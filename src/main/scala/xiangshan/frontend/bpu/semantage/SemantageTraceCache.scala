@@ -68,13 +68,24 @@ class SemantageTraceCache(implicit p: Parameters)
     val s0_fsIsOff:   Bool = Input(Bool())
 
     // S1 & S2 Stall/Flush synchronization with IFU pipeline
-    val s1_fire:      Bool = Input(Bool())
-    val s1_hold:      Bool = Input(Bool()) // Phase 2: hold S1 hit when IBuffer is full
-    val s1_flush:     Bool = Input(Bool())
-    val s2_fire:      Bool = Input(Bool())
-    val s2_flush:     Bool = Input(Bool())
+    val s1_fire:       Bool = Input(Bool())
+    val s1_hold:       Bool = Input(Bool()) // Phase 2.5: hold S1 when S1.5 is back-pressured by IBuffer
+    val s1_flush:      Bool = Input(Bool())
+    val s2_fire:       Bool = Input(Bool())
+    val s2_flush:      Bool = Input(Bool())
 
-    // S1 Early Hit/Count Outputs (for Phase 2 TC-512 Fast Path FTQ consume & IBuffer prevInstrCount)
+    // Phase 2.5 (3.0 GHz STA): Registered S1 -> S1.5 pipeline cut for Fast Path (zero Tag-to-Data/FTQ/ICache comb path)
+    val fastMode:      Bool = Input(Bool())
+    val fastS15Fire:   Bool = Input(Bool())
+    val fastS15Hold:   Bool = Input(Bool())
+    val fastS15Flush:  Bool = Input(Bool())
+
+    // Pure-FF S1.5 Hit/Count Outputs (3.0 GHz timing-clean FTQ consume & IBuffer prevInstrCount)
+    val s15_validOut:    Bool = Output(Bool())
+    val s15_hitOut:      Bool = Output(Bool())
+    val s15_uopCntM1Out: UInt = Output(UInt(5.W))
+
+    // S1 Early Hit/Count Outputs (retained for telemetry/observability)
     val s1_validOut:   Bool = Output(Bool())
     val s1_hitOut:     Bool = Output(Bool())
     val s1_uopCntM1Out: UInt = Output(UInt(5.W))
@@ -259,7 +270,7 @@ class SemantageTraceCache(implicit p: Parameters)
   }.elsewhen(s0_doRead) {
     s1_validQ     := !io.s0_squash
     s1_dupFilledQ := s0_sameAsFill
-  }.elsewhen(io.s1_fire) {
+  }.elsewhen(io.s1_fire || io.fastMode) {
     s1_validQ     := false.B
     s1_dupFilledQ := false.B
   }.elsewhen(s1_sameAsFill) {
@@ -290,11 +301,49 @@ class SemantageTraceCache(implicit p: Parameters)
   private val s1_needBankB = s1_anyHit && s1_uopCntM1(4) // Power-gate Bank B when uopCnt <= 16!
   private val s1_lineAddr  = Cat(s1_setQ, s1_hitWay)
 
-  private val s1_dataReadEn = s1_anyHit && io.s1_fire && !io.s1_flush && !io.coherencyFlush
-  dataBankA.io.r.apply(s1_dataReadEn, s1_lineAddr)
-  dataBankB.io.r.apply(s1_dataReadEn && s1_needBankB, s1_lineAddr)
-  speSideband.io.r.apply(s1_dataReadEn, s1_lineAddr)
-  metaBank.io.r.apply(s1_dataReadEn, s1_lineAddr)
+  // Phase 2.5 (3.0 GHz STA): Stage 1.5 registers latch S1 Tag Compare result cleanly before Data/Meta/SPE SRAM read
+  private val s15_validQ    = RegInit(false.B)
+  private val s15_hitQ      = RegInit(false.B)
+  private val s15_lineAddrQ = RegInit(0.U(TcLineBits.W))
+  private val s15_uopCntM1Q = RegInit(0.U(5.W))
+  private val s15_needBankB = RegInit(false.B)
+  private val s15_setQ      = RegInit(0.U(TcSetBits.W))
+  private val s15_hitWayQ   = RegInit(0.U(TcWayBits.W))
+  private val s15_startPcQ  = RegInit(0.U.asTypeOf(Pc()))
+
+  when(io.coherencyFlush || io.fastS15Flush || !io.fastMode) {
+    s15_validQ := false.B
+    s15_hitQ   := false.B
+  }.elsewhen(io.fastS15Hold) {
+    // Hold registered S1.5 hit cleanly while IBuffer is back-pressured
+  }.elsewhen(s1_validQ && !io.s1_flush) {
+    s15_validQ    := true.B
+    s15_hitQ      := s1_anyHit
+    s15_lineAddrQ := s1_lineAddr
+    s15_uopCntM1Q := s1_uopCntM1
+    s15_needBankB := s1_needBankB
+    s15_setQ      := s1_setQ
+    s15_hitWayQ   := s1_hitWay
+    s15_startPcQ  := s1_startPcQ
+  }.otherwise {
+    s15_validQ := false.B
+    s15_hitQ   := false.B
+  }
+
+  private val coldDataReadEn = !io.fastMode && s1_anyHit && io.s1_fire && !io.s1_flush && !io.coherencyFlush
+  private val fastDataReadEn = io.fastMode && s15_validQ && s15_hitQ && io.fastS15Fire && !io.fastS15Flush && !io.coherencyFlush
+  private val dataReadEn     = coldDataReadEn || fastDataReadEn
+  private val dataReadBankB  = Mux(io.fastMode, fastDataReadEn && s15_needBankB, coldDataReadEn && s1_needBankB)
+  private val dataReadAddr   = Mux(io.fastMode, s15_lineAddrQ, s1_lineAddr)
+
+  dataBankA.io.r.apply(dataReadEn, dataReadAddr)
+  dataBankB.io.r.apply(dataReadBankB, dataReadAddr)
+  speSideband.io.r.apply(dataReadEn, dataReadAddr)
+  metaBank.io.r.apply(dataReadEn, dataReadAddr)
+
+  io.s15_validOut    := io.enable && s15_validQ && !io.coherencyFlush
+  io.s15_hitOut      := io.enable && s15_validQ && s15_hitQ && !io.coherencyFlush
+  io.s15_uopCntM1Out := s15_uopCntM1Q
 
   io.s1_validOut   := io.enable && s1_validQ && !io.coherencyFlush
   io.s1_hitOut     := io.enable && s1_validQ && s1_anyHit && !io.coherencyFlush
@@ -319,7 +368,14 @@ class SemantageTraceCache(implicit p: Parameters)
     s2_validQ     := false.B
     s2_hitQ       := false.B
     s2_dupFilledQ := false.B
-  }.elsewhen(io.s1_fire && !io.s1_flush && !io.coherencyFlush) {
+  }.elsewhen(io.fastMode && io.fastS15Fire && !io.fastS15Flush && !io.coherencyFlush) {
+    s2_validQ     := s15_validQ
+    s2_hitQ       := s15_hitQ
+    s2_dupFilledQ := false.B
+    s2_bankBEnQ   := s15_needBankB
+    s2_uopCntM1Q  := s15_uopCntM1Q
+    s2_startPcQ   := s15_startPcQ
+  }.elsewhen(!io.fastMode && io.s1_fire && !io.s1_flush && !io.coherencyFlush) {
     s2_validQ     := s1_validQ
     s2_hitQ       := s1_anyHit
     s2_dupFilledQ := s1_dupFilledQ || s1_sameAsFill
@@ -421,8 +477,10 @@ class SemantageTraceCache(implicit p: Parameters)
     validFF.foreach(_ := 0.U)
     flushEpoch := flushEpoch + 1.U
   }.otherwise {
-    when(s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush) {
+    when(!io.fastMode && s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush) {
       plruFF(s1_setQ) := plruUpdate(plruFF(s1_setQ), s1_hitWay)
+    }.elsewhen(io.fastMode && s15_validQ && s15_hitQ && io.fastS15Fire && !io.fastS15Flush) {
+      plruFF(s15_setQ) := plruUpdate(plruFF(s15_setQ), s15_hitWayQ)
     }
     when(fillDoWrite) {
       validFF(fillSet) := validFF(fillSet) | UIntToOH(fillVictimWay, TcWays)

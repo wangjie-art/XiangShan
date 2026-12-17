@@ -18,7 +18,7 @@ case class SemantageParameters(
     EnableAsbAheadCtrl:       Boolean = true,
     EnableTraceCache:         Boolean = true,
     EnableTcTrueBypass:       Boolean = true,
-    EnableWayLookupBypass:    Boolean = true,
+    EnableWayLookupBypass:    Boolean = false, // Phase 2.5: disabled for 3.0 GHz STA (eliminates Meta/ITLB->DataSRAM comb path)
     EnablePredecAutoRepair:   Boolean = true,
 
     // Rev 4.0 S1 Single-Cycle Mini-TAGE (2 x 512 x 28b = 28,672 bits = 3.500 KiB exact)

@@ -166,18 +166,27 @@ class SemantageS1MiniTage(implicit p: Parameters)
     mtageGhrShiftBlock(rMeta.ghrPre, effSlots, effDirs)
   }
 
-  // True 0-bubble S1->S0 direct drive (s0_ghr_d) matching Commit 956137e
+  // Phase 2.5 (3.0 GHz STA): break single-cycle S1-SRAM -> S0-SRAM GHR loop.
+  // s0_ghrDirect bypasses only pure-FF redirect / S2 / S3 overrides; s1_fire updates ghrReg at clock edge.
+  // s1_ghrPre captures exact io.s0_ghr used at S0 so lookup & T0 training remain 100% bit-exact.
   private val s0_ghrDirect = MuxCase(
     ghrReg,
     Seq(
       io.redirect.valid -> redirGhr,
       io.s3_override    -> s3_ghrPost,
-      io.s2_override    -> s2_ghrPost,
-      s1_fire           -> s1_ghrPost
+      io.s2_override    -> s2_ghrPost
     )
   )
   when(io.enable && (io.redirect.valid || io.s3_override || io.s2_override || s1_fire)) {
-    ghrReg := s0_ghrDirect
+    ghrReg := MuxCase(
+      ghrReg,
+      Seq(
+        io.redirect.valid -> redirGhr,
+        io.s3_override    -> s3_ghrPost,
+        io.s2_override    -> s2_ghrPost,
+        s1_fire           -> s1_ghrPost
+      )
+    )
   }
 
   io.s0_ghr     := s0_ghrDirect

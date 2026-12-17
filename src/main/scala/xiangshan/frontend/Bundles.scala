@@ -122,8 +122,9 @@ class ICacheToIfuIO(implicit p: Parameters) extends FrontendBundle with HasICach
   val topdown:            ICacheTopdownInfo             = Output(new ICacheTopdownInfo)
   val perf:               ICachePerfInfo                = Output(new ICachePerfInfo)
   val fetchReady:         Bool                          = Output(Bool())
-  val mainPipeEmpty:      Bool                          = Output(Bool())
-  val tcFastHoldMainPipe: Bool                          = Input(Bool())
+  val mainPipeEmpty:        Bool                          = Output(Bool())
+  val wayLookupCanTwoFetch: Bool                          = Output(Bool())
+  val tcFastHoldMainPipe:   Bool                          = Input(Bool())
 }
 
 class IfuToInstrUncacheIO(implicit p: Parameters) extends FrontendBundle {
@@ -145,7 +146,8 @@ class FtqToIfuTcPeekEntry(implicit p: Parameters) extends FrontendBundle {
 }
 
 class FtqToIfuTcPeekIO(implicit p: Parameters) extends FrontendBundle {
-  val req: Vec[FtqToIfuTcPeekEntry] = Vec(MaxFetchReqNum, new FtqToIfuTcPeekEntry)
+  val req:              Vec[FtqToIfuTcPeekEntry] = Vec(3, new FtqToIfuTcPeekEntry)
+  val rawTwoFetchValid: Bool                     = Bool()
 }
 
 class FtqToIfuIO(implicit p: Parameters) extends FrontendBundle {

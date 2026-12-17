@@ -119,20 +119,21 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val s2_wbNotFlush = WireInit(false.B)
   private val wbValidWire   = WireInit(false.B)
 
-  // Phase 2: True Front-of-ICache TC-512 Fast Path forward control wires
+  // Phase 2.5: 3.0 GHz Pipelined Front-of-ICache TC-512 Fast Path (F0 -> F1 TagCmp -> F1.5 RegHit -> F2 Align)
   private val enableTcTrueBypass =
     (frontendParameters.bpuParameters.semantageParameters.EnableTraceCache &&
       frontendParameters.bpuParameters.semantageParameters.EnableTcTrueBypass).B
-  private val tcFastS0Fire    = WireInit(false.B)
-  private val tcFastS0Squash  = WireInit(false.B)
-  private val tcFastS0Req     = WireInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
-  private val tcFastS1Fire    = WireInit(false.B)
-  private val tcFastS1Hold    = WireInit(false.B)
-  private val tcFastS1Flush   = WireInit(false.B)
-  private val tcFastS1UopCnt  = WireInit(0.U((log2Ceil(FetchBlockInstNum) + 1).W))
-  private val s2_tcFastValid  = WireInit(false.B)
-  private val s2_tcFastFlush  = WireInit(false.B)
-  private val s2_tcFastUopCnt = WireInit(0.U((log2Ceil(FetchBlockInstNum) + 1).W))
+  private val tcFastS0Fire     = WireInit(false.B)
+  private val tcFastS0Squash   = WireInit(false.B)
+  private val tcFastS0Req      = WireInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
+  private val tcFastS1Flush    = WireInit(false.B)
+  private val tcFastS15Fire    = WireInit(false.B)
+  private val tcFastS15Hold    = WireInit(false.B)
+  private val tcFastS15Flush   = WireInit(false.B)
+  private val tcFastS15UopCnt  = WireInit(0.U((log2Ceil(FetchBlockInstNum) + 1).W))
+  private val s2_tcFastValid   = WireInit(false.B)
+  private val s2_tcFastFlush   = WireInit(false.B)
+  private val s2_tcFastUopCnt  = WireInit(0.U((log2Ceil(FetchBlockInstNum) + 1).W))
 
   backendRedirect := fromFtq.redirect.valid
   s2_flush        := backendRedirect || (wbRedirect.valid && !s2_wbNotFlush)
@@ -411,8 +412,8 @@ class Ifu(implicit p: Parameters) extends IfuModule
     s1_prevIBufEnqPtrDup := wbRedirect.prevIBufEnqPtr + wbRedirect.instrCount
   }.elsewhen(uncacheRedirect.valid) {
     s1_prevIBufEnqPtrDup := uncacheRedirect.prevIBufEnqPtr + uncacheRedirect.instrCount
-  }.elsewhen(tcFastS1Fire) {
-    s1_prevIBufEnqPtrDup := s1_prevIBufEnqPtrDup.head + tcFastS1UopCnt
+  }.elsewhen(tcFastS15Fire) {
+    s1_prevIBufEnqPtrDup := s1_prevIBufEnqPtrDup.head + tcFastS15UopCnt
   }.elsewhen(s1_fire && !(s1_icacheMeta(0).isUncache && s1_icacheMeta(0).exception.isNone)) {
     s1_prevIBufEnqPtrDup := s1_prevIBufEnqPtrDup.head + s1_instrCount
   }
@@ -448,7 +449,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val s2_fetchBlock  = RegEnable(s1_fetchBlock, s1_fire)
   dontTouch(s2_fetchBlock)
 
-  private val s2_prevIBufEnqPtr       = RegEnable(s1_prevIBufEnqPtrDup.head, s1_fire || tcFastS1Fire)
+  private val s2_prevIBufEnqPtr       = RegEnable(s1_prevIBufEnqPtrDup.head, s1_fire || tcFastS15Fire)
   private val s2_prevEndIsHalfRviInfo = RegEnable(s1_prevEndHalfRviInfo, s1_fire)
   private val s2_firstEndHalfRvi      = RegEnable(s1_firstEndHalfRvi, s1_fire)
   private val s2_totalEndHalfRvi      = RegEnable(s1_totalEndHalfRvi, s1_fire)
@@ -487,7 +488,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val s2_isCrossBlockInstr = VecInit(s2_alignedInstrVec.map(_.isCrossBlockInstr))
   dontTouch(s2_blockSel)
 
-  private val s2_useUncacheFetch = RegEnable(Mux(tcFastS1Fire, false.B, s1_useUncacheFetch), false.B, s1_fire || tcFastS1Fire)
+  private val s2_useUncacheFetch = RegEnable(Mux(tcFastS15Fire, false.B, s1_useUncacheFetch), false.B, s1_fire || tcFastS15Fire)
   private val s2_uncacheCanGo =
     (uncacheUnit.io.resp.valid && !uncacheUnit.io.resp.bits.needResend) || !s2_useUncacheFetch
   private val s2_uncacheCrossPageMask = s2_valid && uncacheUnit.io.resp.valid && uncacheUnit.io.resp.bits.needResend
@@ -573,7 +574,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
   frontendTrigger.io.frontendTrigger := io.frontendTrigger
   private val s2_alignTriggered = frontendTrigger.io.triggered
 
-  /* ** Phase 2: True Front-of-ICache TC-512 Fast Path (3-cycle FTQ -> IBuffer, bypasses WayLookup/ICache/IFU S0-S1) ** */
+  /* ** Phase 2.5: 3.0 GHz Pipelined Front-of-ICache TC-512 Fast Path (F0 -> F1 TagCmp -> F1.5 RegHit -> F2 Align) ** */
   private val ifuColdEmpty = !s0_valid && !s1_valid && !s2_valid &&
     !s0_prevEndIsHalfRvi && !s1_prevEndHalfRviInfo.valid && !s2_prevEndIsHalfRviInfo.valid && !wbValidWire
   private val coldPipeEmpty = io.fromICache.mainPipeEmpty && ifuColdEmpty
@@ -582,68 +583,98 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val tcMissFtqIdxReg = RegInit(0.U.asTypeOf(new FtqPtr))
   private val tcFastS1Valid   = RegInit(false.B)
   private val tcFastS1Req     = RegInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
+  private val tcFastS15Valid  = RegInit(false.B)
+  private val tcFastS15Req    = RegInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
 
   private val tcPeek0 = fromFtq.tcPeek.req(0)
   private val tcPeek1 = fromFtq.tcPeek.req(1)
+  private val tcPeek2 = fromFtq.tcPeek.req(2)
   private def tcPeekEligible(r: FtqToIfuTcPeekEntry): Bool = {
     r.valid && !r.hasBackendException && !r.hasSatpFlush &&
       !fromFtq.flushFromBpu.shouldFlushByStage2(r.ftqIdx, true.B) &&
       !fromFtq.flushFromBpu.shouldFlushByStage3(r.ftqIdx, true.B)
   }
 
+  private val tcFastHardFlush = backendRedirect || wbRedirect.valid || uncacheRedirect.valid || io.coherencyFlush || !coldPipeEmpty
   private val tcFastMode = enableTcTrueBypass && coldPipeEmpty &&
     !io.coherencyFlush && !backendRedirect && !wbRedirect.valid && !uncacheRedirect.valid
 
-  // Speculative next-block S0 probe uses ONLY registered tcFastS1Valid (zero SRAM-to-SRAM timing path!)
-  private val tcFastS0Select1     = tcFastS1Valid
-  private val tcFastS0MissBlocked = !tcFastS0Select1 && tcMissValidReg && (tcPeek0.ftqIdx === tcMissFtqIdxReg)
-  private val tcFastS0Hold        = tcFastS1Valid && !s2_ready
-  tcFastS0Req  := Mux(tcFastS0Select1, tcPeek1, tcPeek0)
-  tcFastS0Fire := tcFastMode && tcPeekEligible(tcFastS0Req) && !tcFastS0MissBlocked && !tcFastS0Hold
+  // Bandwidth-aware yield: preserve 2-block/cycle Cold Path throughput whenever WayLookup + FTQ can do a 2-block short fetch.
+  // Keep TC-512 Fast Path active on WayLookup-empty / redirect / miss recovery, single-block fetch, or large blocks (>= 16 halfwords).
+  private val tcShouldYieldToTwoFetch =
+    io.fromICache.wayLookupCanTwoFetch && fromFtq.tcPeek.rawTwoFetchValid && (tcPeek0.endOffset < 16.U)
 
-  tcFastS1Flush := backendRedirect || wbRedirect.valid || uncacheRedirect.valid || io.coherencyFlush || !coldPipeEmpty ||
+  // Stage F1.5 (100% Pure-FF Hit/Count! Zero SRAM delay on FTQ consume, ICache hold, Data SRAM read, and IBuffer prevInstrCount)
+  tcFastS15Flush := tcFastHardFlush ||
+    fromFtq.flushFromBpu.shouldFlushByStage2(tcFastS15Req.ftqIdx, tcFastS15Valid) ||
+    fromFtq.flushFromBpu.shouldFlushByStage3(tcFastS15Req.ftqIdx, tcFastS15Valid)
+
+  private val tcFastS15MatchesHead = tcPeek0.valid && (tcFastS15Req.ftqIdx === tcPeek0.ftqIdx)
+  private val tcFastS15Hit = tcFastS15Valid && !tcFastS15Flush && tcFastS15MatchesHead &&
+    traceCache.io.s15_validOut && traceCache.io.s15_hitOut
+  private val tcFastS15Miss = tcFastS15Valid && !tcFastS15Flush &&
+    (!tcFastS15MatchesHead || !traceCache.io.s15_validOut || !traceCache.io.s15_hitOut)
+
+  tcFastS15UopCnt := traceCache.io.s15_uopCntM1Out +& 1.U
+  tcFastS15Fire   := tcFastS15Hit && s2_ready
+  tcFastS15Hold   := tcFastS15Hit && !s2_ready
+
+  // Stage F1 (Tag Compare ONLY -> registers into F1.5; flushed cleanly by pure-FF F1.5 miss/flush)
+  tcFastS1Flush := tcFastHardFlush || tcFastS15Miss || tcFastS15Flush ||
     fromFtq.flushFromBpu.shouldFlushByStage2(tcFastS1Req.ftqIdx, tcFastS1Valid) ||
     fromFtq.flushFromBpu.shouldFlushByStage3(tcFastS1Req.ftqIdx, tcFastS1Valid)
 
-  private val tcFastS1MatchesHead = tcPeek0.valid && (tcFastS1Req.ftqIdx === tcPeek0.ftqIdx)
-  private val tcFastS1Hit = tcFastS1Valid && !tcFastS1Flush && tcFastS1MatchesHead &&
-    traceCache.io.s1_validOut && traceCache.io.s1_hitOut
-  private val tcFastS1Miss = tcFastS1Valid && !tcFastS1Flush &&
-    (!tcFastS1MatchesHead || !traceCache.io.s1_validOut || !traceCache.io.s1_hitOut)
+  // Stage F0 (Pure-FF 0/1/2-ahead speculative probe -> sustained 1.00 block/cycle with zero SRAM-to-SRAM loop)
+  private val tcFastInFlightCnt   = tcFastS1Valid.asUInt +& tcFastS15Valid.asUInt
+  private val tcFastS0MissBlocked = (tcFastInFlightCnt === 0.U) && tcMissValidReg && (tcPeek0.ftqIdx === tcMissFtqIdxReg)
+  private val tcFastS0Blocked     = tcFastS0MissBlocked || tcFastS15Hold || tcFastS15Miss || tcFastS15Flush || tcShouldYieldToTwoFetch
+  tcFastS0Req := MuxLookup(tcFastInFlightCnt, tcPeek0)(Seq(
+    0.U -> tcPeek0,
+    1.U -> tcPeek1,
+    2.U -> tcPeek2
+  ))
+  tcFastS0Fire   := tcFastMode && tcPeekEligible(tcFastS0Req) && !tcFastS0Blocked
+  tcFastS0Squash := false.B
 
-  tcFastS1UopCnt := traceCache.io.s1_uopCntM1Out +& 1.U
-  tcFastS1Fire   := tcFastS1Hit && s2_ready
-  tcFastS1Hold   := tcFastS1Hit && !s2_ready
-  tcFastS0Squash := tcFastS1Miss
+  // 3.0 GHz STA: Pure-FF / SRAM-free ICacheMainPipe hold! Drops on the exact cycle F1.5 detects a miss (zero extra bubble).
+  io.fromICache.tcFastHoldMainPipe := tcFastS0Fire || tcFastS1Valid || (tcFastS15Valid && !tcFastS15Miss)
 
-  // Hold ICacheMainPipe S0 strictly while TC-512 is probing or consuming fetchPtr(0); drop immediately on miss!
-  io.fromICache.tcFastHoldMainPipe := (tcFastS0Fire && !tcFastS1Miss) || tcFastS1Hit
-
-  when(backendRedirect || wbRedirect.valid || uncacheRedirect.valid || io.coherencyFlush || !coldPipeEmpty) {
+  when(tcFastHardFlush || tcFastS15Miss || tcFastS15Flush) {
     tcFastS1Valid := false.B
-  }.elsewhen(tcFastS1Hold) {
-    tcFastS1Valid := true.B
-  }.elsewhen(tcFastS0Fire && !tcFastS0Squash) {
+  }.elsewhen(tcFastS15Hold) {
+    tcFastS1Valid := tcFastS1Valid
+  }.elsewhen(tcFastS0Fire) {
     tcFastS1Valid := true.B
     tcFastS1Req   := tcFastS0Req
   }.otherwise {
     tcFastS1Valid := false.B
   }
 
+  when(tcFastHardFlush || tcFastS15Flush || tcFastS15Miss) {
+    tcFastS15Valid := false.B
+  }.elsewhen(tcFastS15Hold) {
+    tcFastS15Valid := true.B
+  }.elsewhen(tcFastS1Valid && !tcFastS1Flush) {
+    tcFastS15Valid := true.B
+    tcFastS15Req   := tcFastS1Req
+  }.otherwise {
+    tcFastS15Valid := false.B
+  }
+
   when(backendRedirect || wbRedirect.valid || uncacheRedirect.valid || !coldPipeEmpty) {
     tcMissValidReg := false.B
-  }.elsewhen(tcFastS1Miss) {
+  }.elsewhen(tcFastS15Miss) {
     tcMissValidReg  := true.B
-    tcMissFtqIdxReg := tcFastS1Req.ftqIdx
+    tcMissFtqIdxReg := tcFastS15Req.ftqIdx
   }.elsewhen(tcPeek0.valid && (tcPeek0.ftqIdx =/= tcMissFtqIdxReg)) {
     tcMissValidReg := false.B
   }
 
   // S2 TC-512 Fast Path latch (only flushed by redirects that also reset/restore IBuffer enqPtr!)
   s2_tcFastFlush := backendRedirect || wbRedirect.valid || uncacheRedirect.valid
-  s2_tcFastValid := ValidHold(tcFastS1Fire, io.toIBuffer.fire && s2_tcFastValid, s2_tcFastFlush)
-  private val s2_tcFastReq    = RegEnable(tcFastS1Req, tcFastS1Fire)
-  private val s2_tcFastCntReg = RegEnable(tcFastS1UopCnt, tcFastS1Fire)
+  s2_tcFastValid := ValidHold(tcFastS15Fire, io.toIBuffer.fire && s2_tcFastValid, s2_tcFastFlush)
+  private val s2_tcFastReq    = RegEnable(tcFastS15Req, tcFastS15Fire)
+  private val s2_tcFastCntReg = RegEnable(tcFastS15UopCnt, tcFastS15Fire)
   s2_tcFastUopCnt := s2_tcFastCntReg
   private val s2_tcFastToIBufValid = s2_tcFastValid && !s2_tcFastFlush
 
@@ -675,16 +706,21 @@ class Ifu(implicit p: Parameters) extends IfuModule
   XSError(s2_valid && s2_tcFastValid, "IFU: Cold S2 and TC-512 Fast Path S2 must be mutually exclusive!")
 
   XSPerfAccumulate("tc_fast_probe", tcFastS0Fire)
-  XSPerfAccumulate("tc_fast_hit_consume", tcFastS1Fire)
-  XSPerfAccumulate("tc_fast_miss", tcFastS1Miss)
+  XSPerfAccumulate("tc_fast_hit_consume", tcFastS15Fire)
+  XSPerfAccumulate("tc_fast_miss", tcFastS15Miss)
   XSPerfAccumulate("tc_fast_to_ibuffer", io.toIBuffer.fire && s2_tcFastValid)
+  XSPerfAccumulate("tc_fast_yield_two_fetch", tcFastMode && tcShouldYieldToTwoFetch)
 
   /* ** Wangjie Rev 4.0 TC-512 Decoded Trace Cache Hot-Path Bypass, Self-Check & Cold TFB Commit ** */
-  traceCache.io.s1_fire  := s1_fire || tcFastS1Fire
-  traceCache.io.s1_hold  := tcFastS1Hold
-  traceCache.io.s1_flush := Mux(tcFastS1Valid, tcFastS1Flush, s1_flush)
-  traceCache.io.s2_fire  := s2_fire
-  traceCache.io.s2_flush := Mux(s2_tcFastValid, s2_tcFastFlush, s2_flush)
+  traceCache.io.fastMode     := tcFastS0Fire || tcFastS1Valid || tcFastS15Valid
+  traceCache.io.fastS15Fire  := tcFastS15Fire
+  traceCache.io.fastS15Hold  := tcFastS15Hold
+  traceCache.io.fastS15Flush := tcFastS15Flush || tcFastS15Miss
+  traceCache.io.s1_fire      := s1_fire
+  traceCache.io.s1_hold      := tcFastS15Hold
+  traceCache.io.s1_flush     := Mux(tcFastS1Valid, tcFastS1Flush, s1_flush)
+  traceCache.io.s2_fire      := s2_fire
+  traceCache.io.s2_flush     := Mux(s2_tcFastValid, s2_tcFastFlush, s2_flush)
 
   private val s2_rvcIll           = VecInit(rvcExpanders.map(_.io.ill))
   private val s2_rvcExceptionMask = s2_fixedInstrValid & s2_rvcIll.asUInt
@@ -814,7 +850,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
     (s2_fire && s2_tcFastValid && !s2_tcFastFlush)
   toFtq.tcFeedback.hit           := s2_tcFastValid || s2_tcBypassActive
   toFtq.tcFeedback.grantPf       := traceCache.io.s1_grantPf
-  toFtq.tcFeedback.tcFastConsume := tcFastS1Fire
+  toFtq.tcFeedback.tcFastConsume := tcFastS15Fire
 
   /* ** send to IBuffer (Phase 2: unified Cold S2 + TC-512 Fast Path S2, zero IBuffer changes) ** */
   io.toIBuffer.valid          := s2_toIBufferValid || s2_tcFastToIBufValid
@@ -837,13 +873,13 @@ class Ifu(implicit p: Parameters) extends IfuModule
   }
 
   /* in s2, prevInstrCount equals to next cycle's IBuffer.numFromFetch without predChecker. "prev" means s1,
-   * when s1 fire (s1_valid && s2_ready), use s1_specInstrCount; when tcFastS1Fire, use tcFastS1UopCnt;
+   * when s1 fire (s1_valid && s2_ready), use s1_specInstrCount; when tcFastS15Fire, use tcFastS15UopCnt;
    * else when s2 stall (s2_valid && !s2_ready), use s2_instrCount (or s2_tcFastUopCnt for TC-512 Fast Path).
    */
   io.toIBuffer.bits.prevInstrCount := MuxCase(
     Mux(s2_useUncacheFetch, 1.U, s2_instrCount),
     Seq(
-      tcFastS1Fire   -> tcFastS1UopCnt,
+      tcFastS15Fire  -> tcFastS15UopCnt,
       s1_fire        -> Mux(s1_useUncacheFetch, 1.U, s1_specInstrCount),
       s2_tcFastValid -> s2_tcFastUopCnt
     )

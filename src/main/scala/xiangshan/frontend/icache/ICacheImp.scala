@@ -186,7 +186,8 @@ class ICacheImp(outer: ICache) extends LazyModuleImp(outer) with HasICacheParame
 
   // notify IFU that Icache pipeline is available & wire Phase 2 TC-512 Fast Path handshake
   io.toIfu.fetchReady          := io.fromFtq.toMainPipe.ready
-  io.toIfu.mainPipeEmpty       := mainPipe.io.mainPipeEmpty
+  io.toIfu.mainPipeEmpty        := mainPipe.io.mainPipeEmpty
+  io.toIfu.wayLookupCanTwoFetch := wayLookup.io.perf.canDeqTwo
   mainPipe.io.tcFastHoldMainPipe := io.toIfu.tcFastHoldMainPipe
 
   // send final accepted fetch bundle

@@ -386,13 +386,19 @@ class Ftq(implicit p: Parameters) extends FtqModule
     }
   }
 
-  // Phase 2: Expose FTQ fetchPtr(0..1) peek to IFU TC-512 Fast Path (zero ICache/WayLookup latency)
+  // Phase 2.5: Expose FTQ fetchPtr(0..2) peek + rawTwoFetchValid for 3.0 GHz pipelined TC-512 Fast Path
+  private val tcPeekReq = VecInit(
+    fetchReq(0),
+    fetchReq(1),
+    Wire(new FtqFetchReq).fromFtqEntry(entryQueue(fetchPtr(2).value))
+  )
+  io.toIfu.tcPeek.rawTwoFetchValid := rawTwoFetchValid
   io.toIfu.tcPeek.req.zipWithIndex.foreach { case (peek, i) =>
     peek.valid := bpuPtr(0) > fetchPtr(i) && !redirect.valid &&
       distanceBetween(fetchPtr(i), commitPtr(0)) < (FtqSize - 1).U
-    peek.startVAddr          := fetchReq(i).startVAddr
-    peek.taken               := fetchReq(i).taken
-    peek.endOffset           := getFtqOffset(fetchReq(i).startVAddr, fetchReq(i).endPosition)
+    peek.startVAddr          := tcPeekReq(i).startVAddr
+    peek.taken               := tcPeekReq(i).taken
+    peek.endOffset           := getFtqOffset(tcPeekReq(i).startVAddr, tcPeekReq(i).endPosition)
     peek.ftqIdx              := fetchPtr(i)
     peek.hasBackendException := backendFlagPtr === fetchPtr(i) && backendException.hasException
     peek.hasSatpFlush        := backendFlagPtr === fetchPtr(i) && hasSatpFlush

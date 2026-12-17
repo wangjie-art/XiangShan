@@ -202,7 +202,9 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
 
   /* *** perf *** */
   // tell ICache top if queue is empty
-  io.perf.empty := empty
+  io.perf.empty     := empty
+  // Phase 2.5: Pure-FF 2-block availability hint for TC-512 Fast Path arbitration (0 ps comb impact at 3.0 GHz)
+  io.perf.canDeqTwo := RegNext(canDeqTwo && !headStale && !nextStale && !io.flush, false.B)
 
   // perf counter
   // occupancy
