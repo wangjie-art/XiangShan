@@ -421,11 +421,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
 
   s1_utageMeta := utage.io.meta.bits
 
-  private val s2_s1Prediction    = RegEnable(s1_prediction, s1_fire)
-  private val s2_s1MtageHit      = RegEnable(s1MiniTage.io.s1_mtageHit, false.B, s1_fire)
-  private val s2_s1MtageSlotMask = RegEnable(s1_mtageBaseSlotMask, 0.U(MtageSlots.W), s1_fire)
-  private val s2_s1MtageDir      = RegEnable(s1MiniTage.io.s1_predDir, 0.U(MtageSlots.W), s1_fire)
-  private val s2_s1MtageStrong   = RegEnable(s1MiniTage.io.s1_predStrong, 0.U(MtageSlots.W), s1_fire)
+  private val s2_s1Prediction = RegEnable(s1_prediction, s1_fire)
 
   s2_realUtageMeta := s2_utageMeta
   s2_realUtageMeta.abtbResult.zipWithIndex.foreach { case (result, idx) =>
@@ -442,25 +438,26 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
     entry => entry.valid && entry.bits.attribute.isConditional
   })
 
-  // Rev 4.0 3G+ Direction Preservation Rule:
-  // Preserve S1 Mini-TAGE's 28b-GHR dynamic direction across S2/S3 whenever MainBTB bimodal counter lacks a TAGE hit!
-  private val s2_baseTakenVec = VecInit(mbtb.io.result.map { entry =>
-    val slot6    = posToMtageSlot(entry.bits.cfiPosition)
-    val useMtage = s2_s1MtageHit && s2_s1MtageSlotMask(slot6) && s2_s1MtageStrong(slot6)
-    Mux(useMtage, s2_s1MtageDir(slot6), entry.bits.taken)
-  })
+  // Use MainBTB's exact per-branch bimodal counter as S2/S3 fallback on Main TAGE misses;
+  // avoids 3.5 KiB S1 Mini-TAGE coarse 6-slot (pos >> 3) aliasing corrupting MainBTB base accuracy.
+  private val s2_baseTakenVec = VecInit(mbtb.io.result.map(_.bits.taken))
 
   private val s2_takenMask = VecInit(mbtb.io.result.zipWithIndex.map { case (entry, i) =>
     val isCond    = s2_isCondVec(i)
     val isJump    = s2_isJumpVec(i)
     val baseTaken = s2_baseTakenVec(i)
 
+    // SemantageLoop outputs are already registered for S2; apply them in S2 to eliminate
+    // unnecessary 2-cycle S3 overrides and bpuS0Flush on loop exits while keeping tageTaken last.
+    val loopValid = semantageLoop.io.loopValidVec(i)
+    val loopTaken = semantageLoop.io.loopTakenVec(i)
+
     val tageTakenValid = tage.io.prediction.fastTakenVec(i).valid
     val tageTaken      = tage.io.prediction.fastTakenVec(i).bits
 
     // tageTaken arrives last, so precompute both candidates and use it only for the final selection.
-    val candidateIfTageNotTaken = isJump || (isCond && (!tageTakenValid && baseTaken))
-    val candidateIfTageTaken    = isJump || (isCond && (tageTakenValid || baseTaken))
+    val candidateIfTageNotTaken = isJump || (isCond && Mux(loopValid, loopTaken, !tageTakenValid && baseTaken))
+    val candidateIfTageTaken    = isJump || (isCond && Mux(loopValid, loopTaken, tageTakenValid || baseTaken))
 
     Mux(tageTaken, candidateIfTageTaken, candidateIfTageNotTaken)
   })

@@ -84,9 +84,15 @@ class ICacheMissUnit(edge: TLEdgeOut)(implicit p: Parameters) extends ICacheModu
   fetchDemux.io.in <> io.fetchReq
   fetchDemux.io.in.valid := io.fetchReq.valid && !fetchHit
   io.fetchReq.ready      := fetchDemux.io.in.ready || fetchHit
+  // Reserve prefetch MSHRs for in-stream FDIP: drop speculative Tier 3 L2-only shadow prefetches
+  // whenever fewer than 3 prefetch MSHRs are free so ShadowTier3 never stalls ICachePrefetchPipe S2
+  // or starves WayLookup / FDIP demand prefetches.
+  private val freePrefetchMshrs  = PopCount(prefetchDemux.io.out.map(_.ready))
+  private val dropL2OnlyPrefetch = io.prefetchReq.bits.l2Only && (freePrefetchMshrs < 3.U)
   prefetchDemux.io.in <> io.prefetchReq
-  prefetchDemux.io.in.valid := io.prefetchReq.valid && !prefetchHit
-  io.prefetchReq.ready      := prefetchDemux.io.in.ready || prefetchHit
+  prefetchDemux.io.in.valid := io.prefetchReq.valid && !prefetchHit && !dropL2OnlyPrefetch
+  io.prefetchReq.ready      := prefetchDemux.io.in.ready || prefetchHit || dropL2OnlyPrefetch
+  XSPerfAccumulate("semantage_l2only_prefetch_dropped", io.prefetchReq.valid && dropL2OnlyPrefetch && !prefetchHit)
 
   // mem_acquire connect
   io.memAcquire.valid     := acquireArb.io.out.valid

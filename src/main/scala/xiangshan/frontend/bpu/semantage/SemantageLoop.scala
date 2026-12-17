@@ -136,7 +136,9 @@ class SemantageLoop(implicit p: Parameters)
 
   for (i <- 0 until NumBtbResultEntries) {
     val isCond = io.s2_mbtbRes(i).valid && io.s2_mbtbRes(i).bits.attribute.isConditional
-    io.loopValidVec(i) := io.enable && !io.redirectValid && !io.s2_flush && isCond && s2_ovrVec(i)
+    // Keep io.loopValidVec free of late redirect/s2_flush so BPU S2 s2_takenMask has zero flush path;
+    // S2/S3 pipeline valid/flush already gates prediction consumption and s2_hasLoopHit gates specIter updates.
+    io.loopValidVec(i) := io.enable && isCond && s2_ovrVec(i)
     io.loopTakenVec(i) := s2_predVec(i)
   }
 
@@ -272,6 +274,6 @@ class SemantageLoop(implicit p: Parameters)
     }
   }
 
-  XSPerfAccumulate("semantage_loop_s2_override", s2_fire && io.loopValidVec.asUInt.orR)
+  XSPerfAccumulate("semantage_loop_s2_override", s2_fire && !io.redirectValid && !io.s2_flush && io.loopValidVec.asUInt.orR)
   XSPerfAccumulate("semantage_loop_train_hit", t0_fire && t0_hasCond && t0_hit)
 }
