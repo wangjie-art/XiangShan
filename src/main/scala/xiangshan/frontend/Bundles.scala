@@ -146,7 +146,7 @@ class FtqToIfuTcPeekEntry(implicit p: Parameters) extends FrontendBundle {
 }
 
 class FtqToIfuTcPeekIO(implicit p: Parameters) extends FrontendBundle {
-  val req:              Vec[FtqToIfuTcPeekEntry] = Vec(3, new FtqToIfuTcPeekEntry)
+  val req:              Vec[FtqToIfuTcPeekEntry] = Vec(6, new FtqToIfuTcPeekEntry)
   val rawTwoFetchValid: Bool                     = Bool()
 }
 
