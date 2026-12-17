@@ -326,7 +326,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
 
   when(io.toICache.toPrefetch.fire) {
     val nextPf = pfPtr + prefetchQueue.io.deq.bits.numFdip
-    when(tcFastConsume && (nextPf(0) <= fetchPtr(0))) {
+    when(tcFastConsume && (nextPf <= fetchPtr(0))) {
       pfPtr := fetchPtr(1)
     }.otherwise {
       pfPtr := nextPf
