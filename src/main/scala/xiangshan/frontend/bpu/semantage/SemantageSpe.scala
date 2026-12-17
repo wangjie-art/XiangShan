@@ -700,70 +700,84 @@ class SemantageSpe(implicit p: Parameters)
   private val t0_mbtbEntries = io.train.meta.mbtb.entries.flatten
   private val t0_branches    = io.train.branches
 
-  private val t0_condTrainMask = VecInit(t0_branches.map(b => b.valid && b.bits.attribute.isConditional))
-  private val t0_hasCond       = t0_condTrainMask.asUInt.orR
-  private val t0_selOH         = PriorityEncoderOH(t0_condTrainMask)
-  private val t0_selBr         = Mux1H(t0_selOH, t0_branches)
-  private val t0_selWay        = getWayIdx(t0_selBr.bits.cfiPosition)
+  // Parallel multi-branch cooperative SC+SPE training: train ALL resolved conditional branches in the block
+  // in a single 1W SRAM cycle via per-way write masks (zero extra SRAM ports).
+  private val t0_wayTrainMaskW = WireInit(VecInit.fill(SpeGehlWays)(false.B))
+  private val t0_wayTakenW     = WireInit(VecInit.fill(SpeGehlWays)(false.B))
+  private val t0_waySpeWrongW  = WireInit(VecInit.fill(SpeGehlWays)(false.B))
+  private val t0_wayAboveThW   = WireInit(VecInit.fill(SpeGehlWays)(false.B))
 
-  private val t0_predLaneIdx = WireInit(0.U(log2Ceil(NumBtbResultEntries).W))
-  private val t0_predLaneHit = WireInit(false.B)
-  for (i <- (0 until NumBtbResultEntries).reverse) {
-    when(t0_mbtbEntries(i).hit(t0_selBr.bits)) {
-      t0_predLaneHit := true.B
-      t0_predLaneIdx := i.U
+  for (b <- t0_branches) {
+    val isCond = b.valid && b.bits.attribute.isConditional
+    val way    = getWayIdx(b.bits.cfiPosition)
+    val laneIdx = WireInit(0.U(log2Ceil(NumBtbResultEntries).W))
+    val laneHit = WireInit(false.B)
+    for (i <- (0 until NumBtbResultEntries).reverse) {
+      when(t0_mbtbEntries(i).hit(b.bits)) {
+        laneHit := true.B
+        laneIdx := i.U
+      }
+    }
+    val scValid   = t0_scMeta.tagePredValid(laneIdx)
+    val scWrong   = t0_scMeta.scPred(laneIdx) =/= b.bits.taken
+    val scLowMarg = !t0_scMeta.sumAboveThres(laneIdx)
+    val speWrong  = t0_meta.spePredVec(laneIdx) =/= b.bits.taken
+    val aboveTh   = t0_meta.speAboveTheta(laneIdx)
+    when(isCond && laneHit && scValid && (scWrong || scLowMarg)) {
+      t0_wayTrainMaskW(way) := true.B
+      t0_wayTakenW(way)     := b.bits.taken
+      t0_waySpeWrongW(way)  := speWrong
+      t0_wayAboveThW(way)   := aboveTh
     }
   }
 
-  // Cooperative SC+SPE perceptron training: train SPE tables only on joint SC+SPE misprediction or low margin
-  private val t0_scValid   = t0_scMeta.tagePredValid(t0_predLaneIdx)
-  private val t0_scWrong   = t0_scMeta.scPred(t0_predLaneIdx) =/= t0_selBr.bits.taken
-  private val t0_scLowMarg = !t0_scMeta.sumAboveThres(t0_predLaneIdx)
-  private val t0_speWrong  = t0_meta.spePredVec(t0_predLaneIdx) =/= t0_selBr.bits.taken
-  private val t0_needTrain = t0_fire && t0_hasCond && t0_predLaneHit && t0_scValid &&
-    (t0_scWrong || t0_scLowMarg)
+  private val t0_wayTrainMask = t0_wayTrainMaskW.asUInt
+  private val t0_needTrain    = t0_fire && t0_wayTrainMask.orR
 
-  private val t1_needTrain = RegNext(t0_needTrain, false.B)
-  private val t1_taken     = RegEnable(t0_selBr.bits.taken, t0_needTrain)
-  private val t1_way       = RegEnable(t0_selWay, t0_needTrain)
-  private val t1_wayOH     = UIntToOH(t1_way, SpeGehlWays)
-  private val t1_brOpHit   = RegEnable(t0_meta.brOpHitMask(t0_selWay), t0_needTrain)
-  private val t1_speWrong  = RegEnable(t0_speWrong, t0_needTrain)
-  private val t1_aboveTh   = RegEnable(t0_meta.speAboveTheta(t0_predLaneIdx), t0_needTrain)
-  private val t1_meta      = RegEnable(t0_meta, t0_needTrain)
-  private val t1_snap      = RegEnable(speSnapByFtq(io.train_ftqIdx), t0_needTrain)
+  private val t1_needTrain    = RegNext(t0_needTrain, false.B)
+  private val t1_wayTrainMask = RegEnable(t0_wayTrainMask, 0.U(SpeGehlWays.W), t0_needTrain)
+  private val t1_wayTaken     = RegEnable(t0_wayTakenW, t0_needTrain)
+  private val t1_waySpeWrong  = RegEnable(t0_waySpeWrongW, t0_needTrain)
+  private val t1_wayAboveTh   = RegEnable(t0_wayAboveThW, t0_needTrain)
+  private val t1_meta         = RegEnable(t0_meta, t0_needTrain)
+  private val t1_snap         = RegEnable(speSnapByFtq(io.train_ftqIdx), t0_needTrain)
+  private val t1_ppuWayMask   = t1_wayTrainMask & t1_meta.brOpHitMask
 
   ppuTables.zipWithIndex.foreach { case (tbl, tIdx) =>
     val wData = VecInit((0 until SpeGehlWays).map { w =>
       val e = Wire(new SemantageGehlEntry(SpeGehlCtrWidth))
-      e.ctr := satUpdate(t1_snap.ppu(tIdx)(w), t1_taken)
+      e.ctr := satUpdate(t1_snap.ppu(tIdx)(w), t1_wayTaken(w))
       e
     })
-    tbl.io.w.apply(t1_needTrain && t1_brOpHit, wData, t1_meta.ppuIdx(tIdx), t1_wayOH)
+    tbl.io.w.apply(t1_needTrain && t1_ppuWayMask.orR, wData, t1_meta.ppuIdx(tIdx), t1_ppuWayMask)
   }
   crcuTables.zipWithIndex.foreach { case (tbl, tIdx) =>
     val wData = VecInit((0 until SpeGehlWays).map { w =>
       val e = Wire(new SemantageGehlEntry(SpeGehlCtrWidth))
-      e.ctr := satUpdate(t1_snap.crcu(tIdx)(w), t1_taken)
+      e.ctr := satUpdate(t1_snap.crcu(tIdx)(w), t1_wayTaken(w))
       e
     })
-    tbl.io.w.apply(t1_needTrain, wData, t1_meta.crcuIdx(tIdx), t1_wayOH)
+    tbl.io.w.apply(t1_needTrain, wData, t1_meta.crcuIdx(tIdx), t1_wayTrainMask)
   }
   iffuTables.zipWithIndex.foreach { case (tbl, tIdx) =>
     val wData = VecInit((0 until SpeGehlWays).map { w =>
       val e = Wire(new SemantageGehlEntry(SpeGehlCtrWidth))
-      e.ctr := satUpdate(t1_snap.iffu(tIdx)(w), t1_taken)
+      e.ctr := satUpdate(t1_snap.iffu(tIdx)(w), t1_wayTaken(w))
       e
     })
-    tbl.io.w.apply(t1_needTrain, wData, t1_meta.iffuIdx(tIdx), t1_wayOH)
+    tbl.io.w.apply(t1_needTrain, wData, t1_meta.iffuIdx(tIdx), t1_wayTrainMask)
   }
 
   when(t1_needTrain) {
-    val curTh = speTheta(t1_way)
-    when(t1_speWrong && t1_aboveTh && curTh < semantageParams.MaxSpeTheta.U) {
-      speTheta(t1_way) := curTh + 1.U
-    }.elsewhen(!t1_speWrong && !t1_aboveTh && curTh > semantageParams.MinSpeTheta.U) {
-      speTheta(t1_way) := curTh - 1.U
+    for (w <- 0 until SpeGehlWays) {
+      when(t1_wayTrainMask(w)) {
+        val curTh = speTheta(w)
+        when(t1_waySpeWrong(w) && t1_wayAboveTh(w) && curTh < semantageParams.MaxSpeTheta.U) {
+          speTheta(w) := curTh + 1.U
+        }.elsewhen(!t1_waySpeWrong(w) && !t1_wayAboveTh(w) && curTh > semantageParams.MinSpeTheta.U) {
+          speTheta(w) := curTh - 1.U
+        }
+      }
     }
   }
 
