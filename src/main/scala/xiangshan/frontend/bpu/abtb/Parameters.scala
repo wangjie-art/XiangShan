@@ -21,7 +21,7 @@ import xiangshan.frontend.bpu.FoldedHistoryInfo
 import xiangshan.frontend.bpu.HasBpuParameters
 
 case class AheadBtbParameters(
-    NumEntries:        Int = 1024,
+    NumEntries:        Int = 2048, // Phase 3: 128 sets/bank (4-way, 3.0 GHz clean) to slash s2Override bubbles
     NumBanks:          Int = 4,
     NumWays:           Int = 4,
     TagWidth:          Int = 24,

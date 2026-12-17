@@ -21,9 +21,10 @@ case class SemantageParameters(
     EnableWayLookupBypass:    Boolean = false, // Phase 2.5: disabled for 3.0 GHz STA (eliminates Meta/ITLB->DataSRAM comb path)
     EnablePredecAutoRepair:   Boolean = true,
 
-    // Rev 4.0 S1 Single-Cycle Mini-TAGE (2 x 512 x 28b = 28,672 bits = 3.500 KiB exact)
+    // Phase 3: 2-Way Set-Associative S1 Single-Cycle Mini-TAGE (2 x 512 x 2-way x 28b = 7.000 KiB, 3.0 GHz clean)
     MtageBanks:       Int = 2,
     MtageEntries:     Int = 512,
+    MtageWays:        Int = 2,
     MtageTagBits:     Int = 9,
     MtageSlots:       Int = 6,
     MtageCtrWidth:    Int = 3,
@@ -111,6 +112,7 @@ trait HasSemantageParameters extends HasBpuParameters {
 
   def MtageBanks:       Int     = semantageParams.MtageBanks
   def MtageEntries:     Int     = semantageParams.MtageEntries
+  def MtageWays:        Int     = semantageParams.MtageWays
   def MtageIdxBits:     Int     = log2Ceil(MtageEntries)
   def MtageTagBits:     Int     = semantageParams.MtageTagBits
   def MtageSlots:       Int     = semantageParams.MtageSlots

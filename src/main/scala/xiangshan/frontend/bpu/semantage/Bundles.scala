@@ -94,6 +94,8 @@ class SemantageMtageResolveMeta(implicit p: Parameters) extends BpuBundle with H
   val tagT2:    UInt                = UInt(MtageTagBits.W)
   val hitT1:    Bool                = Bool()
   val hitT2:    Bool                = Bool()
+  val wayT1:    Bool                = Bool()
+  val wayT2:    Bool                = Bool()
   val provider: UInt                = UInt(2.W) // 0: Base, 1: T1, 2: T2
   val baseDir:  UInt                = UInt(MtageSlots.W)
   val predDir:  UInt                = UInt(MtageSlots.W)

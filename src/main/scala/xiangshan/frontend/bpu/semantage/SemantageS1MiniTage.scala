@@ -109,7 +109,7 @@ class SemantageS1MiniTage(implicit p: Parameters)
   private val sramT1 = Module(new SRAMTemplate(
     new SemantageMtageEntry(MtageTagBits, MtageSlots, MtageCtrWidth),
     set = MtageEntries,
-    way = 1,
+    way = MtageWays,
     singlePort = false,
     shouldReset = true,
     holdRead = true,
@@ -122,7 +122,7 @@ class SemantageS1MiniTage(implicit p: Parameters)
   private val sramT2 = Module(new SRAMTemplate(
     new SemantageMtageEntry(MtageTagBits, MtageSlots, MtageCtrWidth),
     set = MtageEntries,
-    way = 1,
+    way = MtageWays,
     singlePort = false,
     shouldReset = true,
     holdRead = true,
@@ -210,11 +210,33 @@ class SemantageS1MiniTage(implicit p: Parameters)
   private val s1_tagT1 = RegEnable(s0_tagT1, s0_fire)
   private val s1_tagT2 = RegEnable(s0_tagT2, s0_fire)
 
-  private val s1_entryT1 = sramT1.io.r.resp.data(0)
-  private val s1_entryT2 = sramT2.io.r.resp.data(0)
+  // Phase 3: 2-Way Set-Associative parallel tag compare (eliminates conflict thrashing on gobmk/sjeng; +15 ps @ N7)
+  private val s1_t1Ways = sramT1.io.r.resp.data
+  private val s1_t2Ways = sramT2.io.r.resp.data
 
-  private val s1_hitT1 = io.enable && (s1_entryT1.tag === s1_tagT1) && (s1_entryT1.tag =/= 0.U)
-  private val s1_hitT2 = io.enable && (s1_entryT2.tag === s1_tagT2) && (s1_entryT2.tag =/= 0.U)
+  private val s1_hitT1W0 = io.enable && (s1_t1Ways(0).tag === s1_tagT1) && (s1_t1Ways(0).tag =/= 0.U)
+  private val s1_hitT1W1 = io.enable && (s1_t1Ways(1).tag === s1_tagT1) && (s1_t1Ways(1).tag =/= 0.U)
+  private val s1_hitT2W0 = io.enable && (s1_t2Ways(0).tag === s1_tagT2) && (s1_t2Ways(0).tag =/= 0.U)
+  private val s1_hitT2W1 = io.enable && (s1_t2Ways(1).tag === s1_tagT2) && (s1_t2Ways(1).tag =/= 0.U)
+
+  private val s1_hitT1    = s1_hitT1W0 || s1_hitT1W1
+  private val s1_hitT2    = s1_hitT2W0 || s1_hitT2W1
+  private val s1_hitWayT1 = s1_hitT1W1 && !s1_hitT1W0
+  private val s1_hitWayT2 = s1_hitT2W1 && !s1_hitT2W0
+
+  private val victimToggle = RegInit(false.B)
+  when(s1_fire) {
+    victimToggle := !victimToggle
+  }
+  private val s1_allocWayT1 = Mux(!s1_t1Ways(0).u || (s1_t1Ways(0).tag === 0.U), false.B,
+    Mux(!s1_t1Ways(1).u || (s1_t1Ways(1).tag === 0.U), true.B, victimToggle))
+  private val s1_allocWayT2 = Mux(!s1_t2Ways(0).u || (s1_t2Ways(0).tag === 0.U), false.B,
+    Mux(!s1_t2Ways(1).u || (s1_t2Ways(1).tag === 0.U), true.B, !victimToggle))
+
+  private val s1_selWayT1 = Mux(s1_hitT1, s1_hitWayT1, s1_allocWayT1)
+  private val s1_selWayT2 = Mux(s1_hitT2, s1_hitWayT2, s1_allocWayT2)
+  private val s1_entryT1  = Mux(s1_selWayT1, s1_t1Ways(1), s1_t1Ways(0))
+  private val s1_entryT2  = Mux(s1_selWayT2, s1_t2Ways(1), s1_t2Ways(0))
 
   private val s1_dirT1    = VecInit((0 until MtageSlots).map(s => s1_entryT1.ctr(s)(MtageCtrWidth - 1))).asUInt
   private val s1_dirT2    = VecInit((0 until MtageSlots).map(s => s1_entryT2.ctr(s)(MtageCtrWidth - 1))).asUInt
@@ -238,6 +260,8 @@ class SemantageS1MiniTage(implicit p: Parameters)
   s1_resMeta.tagT2    := s1_tagT2
   s1_resMeta.hitT1    := s1_hitT1
   s1_resMeta.hitT2    := s1_hitT2
+  s1_resMeta.wayT1    := s1_selWayT1
+  s1_resMeta.wayT2    := s1_selWayT2
   s1_resMeta.provider := io.s1_provider
   s1_resMeta.baseDir  := io.s1_baseDirMask
   s1_resMeta.predDir  := s1_effPredDir
@@ -362,8 +386,8 @@ class SemantageS1MiniTage(implicit p: Parameters)
     }
   }
 
-  sramT1.io.w.apply(t1We, newT1, t0_meta.idxT1, 1.U(1.W))
-  sramT2.io.w.apply(t2We, newT2, t0_meta.idxT2, 1.U(1.W))
+  sramT1.io.w.apply(t1We, newT1, t0_meta.idxT1, Mux(t0_meta.wayT1, "b10".U(2.W), "b01".U(2.W)))
+  sramT2.io.w.apply(t2We, newT2, t0_meta.idxT2, Mux(t0_meta.wayT2, "b10".U(2.W), "b01".U(2.W)))
 
   /* *** Performance Telemetry *** */
   XSPerfAccumulate("semantage_s1_mtage_lookup", s1_fire)

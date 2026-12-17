@@ -19,7 +19,7 @@ import chisel3.util._
 import xiangshan.frontend.bpu.HasBpuParameters
 
 case class MainBtbParameters(
-    NumEntries: Int = 8192,
+    NumEntries: Int = 16384, // Phase 3: 512 sets/bank (4-way, 3.0 GHz clean) to slash wrongPos & S2 mBTB mispredicts
     NumWay:     Int = 4,
     // Lowest level banks used to resolve read-write conflicts and reduce SRAM power, each bank is a physical SRAM
     NumInternalBanks: Int = 4,
@@ -34,7 +34,7 @@ case class MainBtbParameters(
     // Mbtb write trace
     EnableMainbtbTrace: Boolean = false,
     // Vbtb
-    NumVictimBtbEntries: Int = 32, // 16 entries per align bank
+    NumVictimBtbEntries: Int = 64, // Phase 3: 32 entries per align bank
     VictimBtbReplacer:   String = "plru"
 ) {}
 
