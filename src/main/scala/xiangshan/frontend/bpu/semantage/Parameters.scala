@@ -85,7 +85,7 @@ case class SemantageParameters(
     ShadowMaxHops:          Int = 6,
     ShadowRecentFilter:     Int = 8,
     ShadowTcWinSize:        Int = 256,
-    ShadowTcItlbGateThresh: Int = 218 // 218 / 256 ~= 85.15%
+    ShadowTcItlbGateThresh: Int = 248 // Phase 3.2: 248 / 256 = 96.88% (keeps Shadow active on calculix/xalancbmk/gcc/omnetpp)
 ) {
   require(isPow2(MtageEntries) && MtageBanks == 2 && MtageSlots == 6)
   require(isPow2(TcSets) && TcWays == 4 && TcBankUops == 16)
