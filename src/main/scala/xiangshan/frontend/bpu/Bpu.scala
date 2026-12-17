@@ -370,7 +370,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
     val isCond   = pred.bits.attribute.isConditional
     val slot6    = posToMtageSlot(pred.bits.cfiPosition)
     val mtageDir  = s1MiniTage.io.s1_predDir(slot6)
-    val mtageConf = s1MiniTage.io.s1_mtageHit && s1MiniTage.io.s1_predConf(slot6)
+    val mtageConf = s1MiniTage.io.s1_mtageHit && s1MiniTage.io.s1_predStrong(slot6)
     val condDir   = Mux(s1_utageHitMask(i), s1_utageTakenMask(i), Mux(mtageConf, mtageDir, pred.bits.taken))
     XSPerfAccumulate(
       s"abtb_attribute_mismatch_takenCtr${i}",
@@ -441,6 +441,19 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   // Use MainBTB's exact per-branch bimodal counter as S2/S3 fallback on Main TAGE misses;
   // avoids 3.5 KiB S1 Mini-TAGE coarse 6-slot (pos >> 3) aliasing corrupting MainBTB base accuracy.
   private val s2_baseTakenVec = VecInit(mbtb.io.result.map(_.bits.taken))
+
+  // Pre-loop S2 taken mask fed to SemantageLoop for zero-skew S2 phase-locking & earlier-taken masking
+  private val s2_nonLoopTakenMask = VecInit(mbtb.io.result.zipWithIndex.map { case (_, i) =>
+    val isCond         = s2_isCondVec(i)
+    val isJump         = s2_isJumpVec(i)
+    val baseTaken      = s2_baseTakenVec(i)
+    val tageTakenValid = tage.io.prediction.fastTakenVec(i).valid
+    val tageTaken      = tage.io.prediction.fastTakenVec(i).bits
+    val candNotTaken   = isJump || (isCond && (!tageTakenValid && baseTaken))
+    val candTaken      = isJump || (isCond && (tageTakenValid || baseTaken))
+    Mux(tageTaken, candTaken, candNotTaken)
+  })
+  semantageLoop.io.s2_nonLoopTaken := s2_nonLoopTakenMask
 
   private val s2_takenMask = VecInit(mbtb.io.result.zipWithIndex.map { case (entry, i) =>
     val isCond    = s2_isCondVec(i)
@@ -611,8 +624,9 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private val s2_mtageSlotMaskW = WireInit(VecInit.fill(MtageSlots)(false.B))
   private val s2_mtageDirMaskW  = WireInit(VecInit.fill(MtageSlots)(false.B))
   for (i <- 0 until NumBtbResultEntries) {
-    when(s2_isCondVec(i)) {
-      val s = posToMtageSlot(mbtb.io.result(i).bits.cfiPosition)
+    val pos = mbtb.io.result(i).bits.cfiPosition
+    when(s2_isCondVec(i) && (!s2_taken || pos <= s2_prediction.cfiPosition)) {
+      val s = posToMtageSlot(pos)
       s2_mtageSlotMaskW(s) := true.B
       s2_mtageDirMaskW(s)  := s2_takenMask(i)
     }
@@ -620,8 +634,9 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private val s3_mtageSlotMaskW = WireInit(VecInit.fill(MtageSlots)(false.B))
   private val s3_mtageDirMaskW  = WireInit(VecInit.fill(MtageSlots)(false.B))
   for (i <- 0 until NumBtbResultEntries) {
-    when(s3_isCondVec(i)) {
-      val s = posToMtageSlot(s3_mbtbResult(i).bits.cfiPosition)
+    val pos = s3_mbtbResult(i).bits.cfiPosition
+    when(s3_isCondVec(i) && (!s3_taken || pos <= s3_prediction.cfiPosition)) {
+      val s = posToMtageSlot(pos)
       s3_mtageSlotMaskW(s) := true.B
       s3_mtageDirMaskW(s)  := s3_takenMask(i)
     }

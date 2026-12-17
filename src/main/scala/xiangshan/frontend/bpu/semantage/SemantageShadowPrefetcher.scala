@@ -166,6 +166,7 @@ class SemantageShadowPrefetcher(implicit p: Parameters)
      3. Online DirectSynapse & LeanFork Graph Learning
      -------------------------------------------------------------------------------------------------------------- */
   private val recentSynTarget = RegInit(VecInit.fill(64)(0.U(VAddrBits.W)))
+  private val recentSynTag    = RegInit(VecInit.fill(64)(0.U(ShadowDirectTagBits.W)))
   private val recentSynValid  = RegInit(VecInit.fill(64)(false.B))
   private val directAllocWay  = RegInit(0.U(log2Ceil(ShadowDirectWays).W))
   private val shapeAllocWay   = RegInit(0.U(log2Ceil(ShadowShapeWays).W))
@@ -200,9 +201,10 @@ class SemantageShadowPrefetcher(implicit p: Parameters)
     when(srcPc(VAddrBits - 1, 6) =/= dstPc(VAddrBits - 1, 6)) {
       val dSet      = directSet(srcPc)
       val dTag      = directTag(srcPc)
-      val synIdx    = dSet(5, 0)
-      val fSet      = forkSet(srcPc, io.train.dirMask)
-      val seenOther = recentSynValid(synIdx) && (recentSynTarget(synIdx)(VAddrBits - 1, 6) =/= dstPc(VAddrBits - 1, 6))
+      val synIdx      = dSet(5, 0)
+      val fSet        = forkSet(srcPc, io.train.dirMask)
+      val seenSameSrc = recentSynValid(synIdx) && (recentSynTag(synIdx) === dTag)
+      val seenOther   = seenSameSrc && (recentSynTarget(synIdx)(VAddrBits - 1, 6) =/= dstPc(VAddrBits - 1, 6))
 
       val dEntry = Wire(new ShadowDirectEntry(ShadowDirectTagBits, VAddrBits, forkPtrBits))
       dEntry.valid    := true.B
@@ -234,6 +236,7 @@ class SemantageShadowPrefetcher(implicit p: Parameters)
         )
       }.otherwise {
         recentSynValid(synIdx)  := true.B
+        recentSynTag(synIdx)    := dTag
         recentSynTarget(synIdx) := dstPc
       }
     }
