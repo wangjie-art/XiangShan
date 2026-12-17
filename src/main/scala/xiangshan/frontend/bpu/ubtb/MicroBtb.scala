@@ -277,7 +277,6 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
   when(enableAutoRepair.B && io.enable && io.predecFalseHit.valid && repairHitOH.orR) {
     for (idx <- 0 until NumEntries) {
       when(repairHitOH(idx)) {
-        entries(idx).valid := false.B
         entries(idx).usefulCnt.resetSaturateNegative()
         entries(idx).slot2.valid := false.B
         entries(idx).slot2.taken := false.B

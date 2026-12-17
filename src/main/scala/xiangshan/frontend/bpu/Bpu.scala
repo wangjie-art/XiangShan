@@ -283,6 +283,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   semantageLoop.io.s1_positions := mbtb.io.s1_positions
   semantageLoop.io.s2_mbtbRes    := mbtb.io.result
   semantageLoop.io.redirectValid := redirect.valid
+  semantageLoop.io.s2_flush      := s2_flush
   semantageLoop.io.train         := train
 
   sc.io.mbtbResult          := mbtb.io.result

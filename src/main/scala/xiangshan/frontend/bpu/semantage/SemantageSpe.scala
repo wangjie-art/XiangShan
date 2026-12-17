@@ -639,7 +639,7 @@ class SemantageSpe(implicit p: Parameters)
     val terms = s2_ppuResp.map(t => unbiasedVal(t(w).ctr, ppuActive)) ++
       s2_crcuResp.map(t => unbiasedVal(t(w).ctr, s2_hasCallCtx)) ++
       s2_iffuResp.map(t => unbiasedVal(t(w).ctr, s2_hasFlowCtx))
-    ParallelSingedExpandingAdd(terms).asTypeOf(SInt(11.W))
+    ParallelSingedExpandingAdd(terms).pad(11)
   })
   io.s2_wayPercsum := s2_wayPercsum
 

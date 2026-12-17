@@ -41,6 +41,7 @@ class SemantageLoop(implicit p: Parameters)
     val enable:        Bool                   = Input(Bool())
     val stageCtrl:     StageCtrl              = Input(new StageCtrl)
     val redirectValid: Bool                   = Input(Bool())
+    val s2_flush:      Bool                   = Input(Bool())
     val s1_startPc:    Pc                     = Input(Pc())
     val s1_positions:  Vec[UInt]              = Input(Vec(NumBtbResultEntries, UInt(CfiPositionWidth.W)))
     val s2_mbtbRes:    Vec[Valid[Prediction]] = Input(Vec(NumBtbResultEntries, Valid(new Prediction)))
@@ -93,6 +94,12 @@ class SemantageLoop(implicit p: Parameters)
   private val s1_wayVec  = Wire(Vec(NumBtbResultEntries, UInt(log2Ceil(LoopWays).W)))
   private val s1_setVec  = Wire(Vec(NumBtbResultEntries, UInt(setBits.W)))
 
+  // Forward wires for S2->S1 speculative specIter bypass on tight back-to-back loops
+  private val s2_willIncSpec  = Wire(Bool())
+  private val s2_incWay       = Wire(UInt(log2Ceil(LoopWays).W))
+  private val s2_incSet       = Wire(UInt(setBits.W))
+  private val s2_nextSpecIter = Wire(UInt(LoopIterWidth.W))
+
   for (i <- 0 until NumBtbResultEntries) {
     val cfiPc = getCfiPcFromPosition(io.s1_startPc, io.s1_positions(i)).toUInt
     val tag   = loopTag(cfiPc)
@@ -103,18 +110,22 @@ class SemantageLoop(implicit p: Parameters)
     val wayHits = VecInit((0 until LoopWays).map { w =>
       wayEntries(w).valid && wayEntries(w).tag === tag
     })
-    val hitOH = PriorityEncoderOH(wayHits)
-    val hit   = wayHits.asUInt.orR
-    val entry = Mux1H(hitOH, wayEntries)
+    val hitOH  = PriorityEncoderOH(wayHits)
+    val hit    = wayHits.asUInt.orR
+    val entry  = Mux1H(hitOH, wayEntries)
+    val selWay = OHToUInt(hitOH)
+    val selSet = Mux1H(hitOH, sets)
 
-    val isExitIter = (entry.specIter + 1.U) === entry.pastIter && entry.pastIter =/= 0.U
-    val predTaken  = Mux(isExitIter, !entry.dir, entry.dir)
+    val bypassS2    = s2_willIncSpec && (s2_incWay === selWay) && (s2_incSet === selSet)
+    val effSpecIter = Mux(bypassS2, s2_nextSpecIter, entry.specIter)
+    val isExitIter  = (effSpecIter + 1.U) === entry.pastIter && entry.pastIter =/= 0.U
+    val predTaken   = Mux(isExitIter, !entry.dir, entry.dir)
 
     s1_hitVec(i)  := hit
     s1_ovrVec(i)  := hit && entry.specValid && (entry.conf === maxConf) && (entry.pastIter > 1.U)
     s1_predVec(i) := predTaken
-    s1_wayVec(i)  := OHToUInt(hitOH)
-    s1_setVec(i)  := Mux1H(hitOH, sets)
+    s1_wayVec(i)  := selWay
+    s1_setVec(i)  := selSet
   }
 
   private val s2_hitVec  = RegEnable(s1_hitVec, s1_fire)
@@ -125,7 +136,7 @@ class SemantageLoop(implicit p: Parameters)
 
   for (i <- 0 until NumBtbResultEntries) {
     val isCond = io.s2_mbtbRes(i).valid && io.s2_mbtbRes(i).bits.attribute.isConditional
-    io.loopValidVec(i) := io.enable && !io.redirectValid && isCond && s2_ovrVec(i)
+    io.loopValidVec(i) := io.enable && !io.redirectValid && !io.s2_flush && isCond && s2_ovrVec(i)
     io.loopTakenVec(i) := s2_predVec(i)
   }
 
@@ -134,19 +145,24 @@ class SemantageLoop(implicit p: Parameters)
   io.meta.predVec     := RegEnable(s2_predVec, s2_fire)
   io.meta.wayVec      := RegEnable(s2_wayVec, s2_fire)
 
-  // Advance speculative iteration counter in S2 for the first matching conditional loop branch
+  // Advance speculative iteration counter in S2 for the first matching conditional loop branch (never on flushed S2)
   private val s2_condHitMask = VecInit((0 until NumBtbResultEntries).map { i =>
     io.s2_mbtbRes(i).valid && io.s2_mbtbRes(i).bits.attribute.isConditional && s2_hitVec(i)
   })
-  private val s2_hasLoopHit = s2_fire && !io.redirectValid && s2_condHitMask.asUInt.orR
+  private val s2_hasLoopHit = s2_fire && !io.redirectValid && !io.s2_flush && s2_condHitMask.asUInt.orR
   private val s2_selOH      = PriorityEncoderOH(s2_condHitMask)
   private val s2_selWay     = Mux1H(s2_selOH, s2_wayVec)
   private val s2_selSet     = Mux1H(s2_selOH, s2_setVec)
   private val s2_selEntry   = table(s2_selWay)(s2_selSet)
+  private val s2_rawNext    = s2_selEntry.specIter + 1.U
 
-  when(s2_hasLoopHit && s2_selEntry.specValid && s2_selEntry.pastIter > 1.U) {
-    val nextSpec = s2_selEntry.specIter + 1.U
-    table(s2_selWay)(s2_selSet).specIter := Mux(nextSpec >= s2_selEntry.pastIter, 0.U, nextSpec)
+  s2_willIncSpec  := s2_hasLoopHit && s2_selEntry.specValid && (s2_selEntry.pastIter > 1.U)
+  s2_incWay       := s2_selWay
+  s2_incSet       := s2_selSet
+  s2_nextSpecIter := Mux(s2_rawNext >= s2_selEntry.pastIter, 0.U, s2_rawNext)
+
+  when(s2_willIncSpec) {
+    table(s2_selWay)(s2_selSet).specIter := s2_nextSpecIter
   }
 
   /* --------------------------------------------------------------------------------------------------------------
@@ -200,12 +216,15 @@ class SemantageLoop(implicit p: Parameters)
           table(t0_hitWay)(setIdx).specIter  := 0.U
           table(t0_hitWay)(setIdx).specValid := false.B
         }.elsewhen(nextIter === t0_entry.pastIter) {
-          // Exact trip count match -> boost confidence rapidly toward 4'hF & re-sync specIter
+          // Exact trip count match -> boost confidence rapidly toward 4'hF;
+          // only initialize specIter/specValid when not already synced so T0 never clobbers live S2 specIter
           val nextConf = Mux(t0_entry.conf >= (maxConf - 3.U), maxConf, t0_entry.conf + 3.U)
-          table(t0_hitWay)(setIdx).conf      := nextConf
-          table(t0_hitWay)(setIdx).age       := maxAge
-          table(t0_hitWay)(setIdx).specIter  := 0.U
-          table(t0_hitWay)(setIdx).specValid := (nextConf === maxConf)
+          table(t0_hitWay)(setIdx).conf := nextConf
+          table(t0_hitWay)(setIdx).age  := maxAge
+          when(!t0_entry.specValid && (nextConf === maxConf)) {
+            table(t0_hitWay)(setIdx).specIter  := 0.U
+            table(t0_hitWay)(setIdx).specValid := true.B
+          }
         }.otherwise {
           // Irregular trip count -> decay/re-learn
           table(t0_hitWay)(setIdx).pastIter  := nextIter
