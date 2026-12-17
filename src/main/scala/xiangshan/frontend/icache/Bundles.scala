@@ -347,6 +347,7 @@ class WayLookupEntry(implicit p: Parameters) extends ICacheBundle {
   val pTag:        UInt      = UInt(tagBits.W)
   val isMmio:      Bool      = Bool()
   val itlbPbmt:    UInt      = UInt(Pbmt.width.W)
+  val ftqIdx:      FtqPtr    = new FtqPtr
 
   val debug_ftqIdx:     Option[FtqPtr] = Option.when(!env.FPGAPlatform)(new FtqPtr)
   val debug_startVAddr: Option[Pc]     = Option.when(!env.FPGAPlatform)(Pc())

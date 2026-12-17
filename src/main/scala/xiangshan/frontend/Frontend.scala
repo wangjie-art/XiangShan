@@ -148,10 +148,17 @@ class FrontendInlinedImp(outer: FrontendInlined) extends FrontendInlinedImpBase(
   // trigger
   ifu.io.frontendTrigger := csrCtrl.frontendTrigger
 
-  // RVCDecoder fsIsOff & Rev 4.0 TC-512 1-cycle FENCE.I / SFENCE.VMA / SATP coherency flush
+  // RVCDecoder fsIsOff & Phase 2 TC-512 1-cycle full coherency flush
+  // (FENCE.I / SFENCE.VMA / SATP / VSATP / HGATP / priv-mode / debug-mode / PMP CSR / Trigger CSR)
+  private val tcImodeChanged = tlbCsr.priv.imode =/= RegNext(tlbCsr.priv.imode)
+  private val tcDebugChanged = tlbCsr.priv.debug =/= RegNext(tlbCsr.priv.debug)
+  private val tcPmpCsrWrite  = csrCtrl.distributeCsr.w.valid
+  private val tcTrigChanged  = csrCtrl.frontendTrigger.tUpdate.valid ||
+    (csrCtrl.frontendTrigger.tEnableVec.asUInt =/= RegNext(csrCtrl.frontendTrigger.tEnableVec.asUInt))
   ifu.io.csrFsIsOff := csrCtrl.fsIsOff
   ifu.io.coherencyFlush := RegNext(io.fencei) || sfence.valid ||
-    tlbCsr.satp.changed || tlbCsr.vsatp.changed || tlbCsr.hgatp.changed || tlbCsr.priv.virtChanged
+    tlbCsr.satp.changed || tlbCsr.vsatp.changed || tlbCsr.hgatp.changed || tlbCsr.priv.virtChanged ||
+    tcImodeChanged || tcDebugChanged || tcPmpCsrWrite || tcTrigChanged
 
   // bpu ctrl
   bpu.io.ctrl        := csrCtrl.bpCtrl

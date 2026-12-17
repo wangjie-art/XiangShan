@@ -63,7 +63,9 @@ class ICacheMainPipe(implicit p: Parameters) extends ICacheModule
     // Pmp
     val pmp: PmpCheckBundle = new PmpCheckBundle
     // Ifu
-    val toIfu: MainPipeToIfuIO = new MainPipeToIfuIO
+    val toIfu:              MainPipeToIfuIO = new MainPipeToIfuIO
+    val tcFastHoldMainPipe: Bool            = Input(Bool())
+    val mainPipeEmpty:      Bool            = Output(Bool())
     // backend/Beu
     val error: Valid[L1CacheErrorInfo] = Output(ValidIO(new L1CacheErrorInfo))
 
@@ -161,7 +163,7 @@ class ICacheMainPipe(implicit p: Parameters) extends ICacheModule
   s0_flush := io.flush || io.flushFromBpu.shouldFlushByStage2(s0_ftqIdx, s0_valid) ||
     io.flushFromBpu.shouldFlushByStage3(s0_ftqIdx, s0_valid)
 
-  private val s0_canAccept = toData.ready && s1_ready
+  private val s0_canAccept = toData.ready && s1_ready && !io.tcFastHoldMainPipe
   io.fromFtq.ready       := s0_canAccept && io.fromWayLookup.valid && !s0_flush
   io.fromWayLookup.ready := s0_canAccept && io.fromFtq.valid && !s0_flush
 
@@ -199,7 +201,7 @@ class ICacheMainPipe(implicit p: Parameters) extends ICacheModule
     ******************************************************************************
     */
 
-  toData.valid := s0_valid && s1_ready && !s0_flush
+  toData.valid := s0_valid && s1_ready && !s0_flush && !io.tcFastHoldMainPipe
   toData.bits.zipWithIndex.foreach { case (readReq, i) =>
     readReq.valid        := s0_req(i).valid
     readReq.bits.bankSel := s0_req(i).bankSel
@@ -215,6 +217,7 @@ class ICacheMainPipe(implicit p: Parameters) extends ICacheModule
    * - response to Ifu
    */
   private val s1_valid          = ValidHold(s0_fire, s1_fire, s1_flush)
+  io.mainPipeEmpty := !s1_valid
   private val s1_req            = RegEnable(s0_req, s0_fire)
   private val s1_wayLookupEntry = RegEnable(s0_wayLookupEntry, s0_fire)
   private val s1_exceptionInfo  = RegEnable(s0_exceptionInfo, s0_fire)

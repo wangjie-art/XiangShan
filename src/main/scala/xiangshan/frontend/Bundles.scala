@@ -117,11 +117,13 @@ class FtqToICacheIO(implicit p: Parameters) extends FrontendBundle {
 }
 
 class ICacheToIfuIO(implicit p: Parameters) extends FrontendBundle with HasICacheParameters {
-  val req:        DecoupledIO[MainPipeToIfuReq] = DecoupledIO(new MainPipeToIfuReq)
-  val corrupt:    Vec[Vec[Bool]]                = Vec(FetchPorts, Vec(PortNumber, Bool()))
-  val topdown:    ICacheTopdownInfo             = Output(new ICacheTopdownInfo)
-  val perf:       ICachePerfInfo                = Output(new ICachePerfInfo)
-  val fetchReady: Bool                          = Output(Bool())
+  val req:                DecoupledIO[MainPipeToIfuReq] = DecoupledIO(new MainPipeToIfuReq)
+  val corrupt:            Vec[Vec[Bool]]                = Vec(FetchPorts, Vec(PortNumber, Bool()))
+  val topdown:            ICacheTopdownInfo             = Output(new ICacheTopdownInfo)
+  val perf:               ICachePerfInfo                = Output(new ICachePerfInfo)
+  val fetchReady:         Bool                          = Output(Bool())
+  val mainPipeEmpty:      Bool                          = Output(Bool())
+  val tcFastHoldMainPipe: Bool                          = Input(Bool())
 }
 
 class IfuToInstrUncacheIO(implicit p: Parameters) extends FrontendBundle {
@@ -132,10 +134,25 @@ class InstrUncacheToIfuIO(implicit p: Parameters) extends FrontendBundle {
   val resp: DecoupledIO[InstrUncacheResp] = Decoupled(new InstrUncacheResp)
 }
 
+class FtqToIfuTcPeekEntry(implicit p: Parameters) extends FrontendBundle {
+  val valid:               Bool      = Bool()
+  val startVAddr:          GuardedPc = GuardedPc()
+  val taken:               Bool      = Bool()
+  val endOffset:           UInt      = UInt(CfiPositionWidth.W)
+  val ftqIdx:              FtqPtr    = new FtqPtr
+  val hasBackendException: Bool      = Bool()
+  val hasSatpFlush:        Bool      = Bool()
+}
+
+class FtqToIfuTcPeekIO(implicit p: Parameters) extends FrontendBundle {
+  val req: Vec[FtqToIfuTcPeekEntry] = Vec(MaxFetchReqNum, new FtqToIfuTcPeekEntry)
+}
+
 class FtqToIfuIO(implicit p: Parameters) extends FrontendBundle {
   val redirect:     Valid[Redirect]       = Valid(new Redirect)
   val flushFromBpu: BpuFlushInfo          = new BpuFlushInfo
   val topdownInfo:  FrontendTopDownBundle = new FrontendTopDownBundle
+  val tcPeek:       FtqToIfuTcPeekIO      = new FtqToIfuTcPeekIO
 }
 
 class FrontendRedirect(implicit p: Parameters) extends FrontendBundle {

@@ -329,6 +329,7 @@ class ICachePrefetchPipe(implicit p: Parameters) extends ICacheModule
     port.bits.entry.metaCodes   := VecInit(s1_reqMetaInfo(i).map(_.metaCodes))
     port.bits.entry.isMmio      := s1_isMmio
     port.bits.entry.itlbPbmt    := s1_itlbPbmt
+    port.bits.entry.ftqIdx      := s1_req(i).ftqIdx
 
     port.bits.exceptionEntry.itlbException     := s1_itlbException
     port.bits.exceptionEntry.gpAddr            := s1_gpAddr(i)(PAddrBitsMax - 1, 0)

@@ -322,8 +322,17 @@ class Ftq(implicit p: Parameters) extends FtqModule
   }
   prefetchQueue.io.fdip.distance := distanceBetween(pfPtr(0), fetchPtr(0))
 
+  private val tcFastConsume = io.fromIfu.tcFeedback.tcFastConsume && !redirect.valid
+
   when(io.toICache.toPrefetch.fire) {
-    pfPtr := pfPtr + prefetchQueue.io.deq.bits.numFdip
+    val nextPf = pfPtr + prefetchQueue.io.deq.bits.numFdip
+    when(tcFastConsume && (nextPf(0) <= fetchPtr(0))) {
+      pfPtr := fetchPtr(1)
+    }.otherwise {
+      pfPtr := nextPf
+    }
+  }.elsewhen(tcFastConsume && (pfPtr(0) <= fetchPtr(0))) {
+    pfPtr := fetchPtr(1)
   }
 
   io.toICache.toPrefetch.valid := prefetchQueue.io.deq.valid
@@ -377,8 +386,22 @@ class Ftq(implicit p: Parameters) extends FtqModule
     }
   }
 
+  // Phase 2: Expose FTQ fetchPtr(0..1) peek to IFU TC-512 Fast Path (zero ICache/WayLookup latency)
+  io.toIfu.tcPeek.req.zipWithIndex.foreach { case (peek, i) =>
+    peek.valid := bpuPtr(0) > fetchPtr(i) && !redirect.valid &&
+      distanceBetween(fetchPtr(i), commitPtr(0)) < (FtqSize - 1).U
+    peek.startVAddr          := fetchReq(i).startVAddr
+    peek.taken               := fetchReq(i).taken
+    peek.endOffset           := getFtqOffset(fetchReq(i).startVAddr, fetchReq(i).endPosition)
+    peek.ftqIdx              := fetchPtr(i)
+    peek.hasBackendException := backendFlagPtr === fetchPtr(i) && backendException.hasException
+    peek.hasSatpFlush        := backendFlagPtr === fetchPtr(i) && hasSatpFlush
+  }
+
   when(io.toICache.toMainPipe.fire) {
     fetchPtr := Mux(io.fromICache.fromMainPipe.realTwoFetchValid, fetchPtr + 2.U, fetchPtr + 1.U)
+  }.elsewhen(tcFastConsume) {
+    fetchPtr := fetchPtr + 1.U
   }
 
   // bpu override fetch/pf ptr

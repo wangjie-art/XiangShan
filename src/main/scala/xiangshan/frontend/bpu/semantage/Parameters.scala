@@ -17,6 +17,8 @@ case class SemantageParameters(
     EnableS1MiniTage:         Boolean = true,
     EnableAsbAheadCtrl:       Boolean = true,
     EnableTraceCache:         Boolean = true,
+    EnableTcTrueBypass:       Boolean = true,
+    EnableWayLookupBypass:    Boolean = true,
     EnablePredecAutoRepair:   Boolean = true,
 
     // Rev 4.0 S1 Single-Cycle Mini-TAGE (2 x 512 x 28b = 28,672 bits = 3.500 KiB exact)
@@ -103,6 +105,8 @@ trait HasSemantageParameters extends HasBpuParameters {
   def EnableSemantageS1MiniTage:       Boolean = semantageParams.EnableS1MiniTage
   def EnableSemantageAsbCtrl:          Boolean = semantageParams.EnableAsbAheadCtrl
   def EnableSemantageTraceCache:       Boolean = semantageParams.EnableTraceCache
+  def EnableSemantageTcTrueBypass:     Boolean = semantageParams.EnableTcTrueBypass
+  def EnableSemantageWayLookupBypass:  Boolean = semantageParams.EnableWayLookupBypass
   def EnableSemantagePredecAutoRepair: Boolean = semantageParams.EnablePredecAutoRepair
 
   def MtageBanks:       Int     = semantageParams.MtageBanks

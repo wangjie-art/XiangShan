@@ -32,8 +32,9 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
     with HasCircularQueuePtrHelper {
 
   class ICacheWayLookupIO(implicit p: Parameters) extends ICacheBundle {
-    val flush:        Bool         = Input(Bool())
-    val flushFromBpu: BpuFlushInfo = Input(new BpuFlushInfo)
+    val flush:           Bool         = Input(Bool())
+    val flushFromBpu:    BpuFlushInfo = Input(new BpuFlushInfo)
+    val currentFetchPtr: FtqPtr       = Input(new FtqPtr)
 
     val toMainPipe:   DecoupledIO[WayLookupToMainPipeBundle] = DecoupledIO(new WayLookupToMainPipeBundle)
     val fromMainPipe: MainPipeToWayLookupBundle              = Input(new MainPipeToWayLookupBundle)
@@ -88,9 +89,18 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
     writePtr := writePtr + enqCnt
   }
 
+  // Phase 2: Auto-drain stale WayLookup entries already consumed by TC-512 Fast Path (up to 2/cycle).
+  // Gate with !bpuS3FlushValid so readPtr can never overtake a rewinding writePtr on the same cycle.
+  private val headStale = !empty && isBefore(entries(readPtr.value).ftqIdx, io.currentFetchPtr)
+  private val nextStale = (numValidEntries > 1.U) && headStale &&
+    isBefore(entries((readPtr + 1.U).value).ftqIdx, io.currentFetchPtr)
+  private val doStaleDrain = headStale && !bpuS3FlushValid && !io.flush
+
   when(io.flush) {
     readPtr.value := 0.U
     readPtr.flag  := false.B
+  }.elsewhen(doStaleDrain) {
+    readPtr := readPtr + Mux(nextStale, 2.U, 1.U)
   }.elsewhen(io.toMainPipe.fire) {
     val deqCnt = Mux(io.fromMainPipe.realTwoFetchValid, 2.U, 1.U)
     readPtr := readPtr + deqCnt
@@ -144,11 +154,24 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
     )
   })
 
-  io.toMainPipe.valid := canDeq && !io.flush
+  // Phase 2: 0-cycle single-entry write-to-read bypass when WayLookup is empty (saves 1 cycle on every redirect/underrun).
+  private val enableWayLookupBypass =
+    frontendParameters.bpuParameters.semantageParameters.EnableWayLookupBypass.B
+  private val bypassValid = enableWayLookupBypass &&
+    empty && io.write.head.fire && !io.flush &&
+    !isBefore(io.write.head.bits.ftqIdx, io.currentFetchPtr)
+
+  io.toMainPipe.valid := ((canDeq && !headStale) || bypassValid) && !io.flush
   io.toMainPipe.bits.wayLookupInfo.zipWithIndex.foreach { case (info, i) =>
-    info.valid               := (if (i == 0) true.B else canDeqTwo)
-    info.bits.entry          := fetchReqEntry(i)
-    info.bits.exceptionEntry := fetchReqExceptionEntry(i)
+    if (i == 0) {
+      info.valid               := true.B
+      info.bits.entry          := Mux(bypassValid, io.write.head.bits.entry, fetchReqEntry(0))
+      info.bits.exceptionEntry := Mux(bypassValid, io.write.head.bits.exceptionEntry, fetchReqExceptionEntry(0))
+    } else {
+      info.valid               := !bypassValid && canDeqTwo
+      info.bits.entry          := fetchReqEntry(1)
+      info.bits.exceptionEntry := fetchReqExceptionEntry(1)
+    }
   }
 
   /**
@@ -192,6 +215,8 @@ class ICacheWayLookup(implicit p: Parameters) extends ICacheModule
   )
   XSPerfAccumulate("write", io.write.head.fire)
   XSPerfAccumulate("empty_when_write", empty && io.write.head.fire)
+  XSPerfAccumulate("waylookup_zero_cycle_bypass", bypassValid && io.toMainPipe.fire)
+  XSPerfAccumulate("waylookup_stale_drain", doStaleDrain)
   // exception stall cycles
   XSPerfAccumulate("waitingForExceptionRead", exceptionEntry.valid && !empty)
   XSPerfAccumulate("waitingForExceptionFlush", exceptionEntry.valid && empty)

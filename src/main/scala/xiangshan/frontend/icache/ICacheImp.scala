@@ -168,9 +168,10 @@ class ICacheImp(outer: ICache) extends LazyModuleImp(outer) with HasICacheParame
   mainPipe.io.fromWayLookup <> wayLookup.io.toMainPipe
   io.toFtq.fromMainPipe := mainPipe.io.toFtq
 
-  wayLookup.io.flush        := io.fromFtq.redirectFlush
-  wayLookup.io.flushFromBpu := io.fromFtq.flushFromBpu
-  wayLookup.io.fromMainPipe := mainPipe.io.toWayLookup
+  wayLookup.io.flush           := io.fromFtq.redirectFlush
+  wayLookup.io.flushFromBpu    := io.fromFtq.flushFromBpu
+  wayLookup.io.currentFetchPtr := io.fromFtq.toMainPipe.bits.req(0).ftqIdx
+  wayLookup.io.fromMainPipe    := mainPipe.io.toWayLookup
   wayLookup.io.write <> prefetcher.io.wayLookupWrite
   wayLookup.io.update := missUnit.io.resp
 
@@ -183,8 +184,10 @@ class ICacheImp(outer: ICache) extends LazyModuleImp(outer) with HasICacheParame
   io.itlb <> prefetcher.io.itlb
   io.itlbFlushPipe := prefetcher.io.itlbFlushPipe
 
-  // notify IFU that Icache pipeline is available
-  io.toIfu.fetchReady := io.fromFtq.toMainPipe.ready
+  // notify IFU that Icache pipeline is available & wire Phase 2 TC-512 Fast Path handshake
+  io.toIfu.fetchReady          := io.fromFtq.toMainPipe.ready
+  io.toIfu.mainPipeEmpty       := mainPipe.io.mainPipeEmpty
+  mainPipe.io.tcFastHoldMainPipe := io.toIfu.tcFastHoldMainPipe
 
   // send final accepted fetch bundle
   io.toIfu.req <> mainPipe.io.toIfu.req
