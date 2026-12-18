@@ -241,21 +241,29 @@ class SemantageTraceCache(implicit p: Parameters)
   private val fillFullTag = calcFullTag(io.fillStartPc)
   private val fillDoWrite = Wire(Bool())
 
-  tagSram.io.r.apply(s0_doRead, s0_set)
+  // Exact 4-way deduplication wires for pending Macro-Block MTFB commit (zero extra SRAM ports)
+  private val macroCheckS0    = Wire(Bool())
+  private val macroPendSetW   = Wire(UInt(TcSetBits.W))
+  private val wSetW           = Wire(UInt(TcSetBits.W))
+  private val wFullTagW       = Wire(UInt((VAddrBits - 1).W))
+  private val wEndOffsetW     = Wire(UInt(CfiPositionWidth.W))
+  private val wTakenW         = Wire(Bool())
+  private val wFsIsOffW       = Wire(Bool())
+  private val wNumSegsW       = Wire(UInt(2.W))
+  private val wMacroHashW     = Wire(UInt(8.W))
 
-  private val effFillNumSegs   = Mux(io.fillIsMacro, io.fillNumSegs, 1.U(2.W))
-  private val effFillMacroHash = Mux(io.fillIsMacro, io.fillMacroHash, 0.U(8.W))
+  tagSram.io.r.apply(s0_doRead || macroCheckS0, Mux(s0_doRead, s0_set, macroPendSetW))
 
-  // Snoop concurrent S2 TFB commit against S0/S1 in-flight lookups so tight loops or stalls
+  // Snoop concurrent TFB / MTFB commit against S0/S1 in-flight lookups so tight loops or stalls
   // can never allocate a duplicate way for the same key.
   private val s0_sameAsFill = fillDoWrite &&
-    (s0_set === fillSet) &&
-    (s0_fullTag === fillFullTag) &&
-    (io.s0_endOffset === io.fillEndOffset) &&
-    (io.s0_taken === io.fillTaken) &&
-    (io.s0_fsIsOff === io.fillFsIsOff) &&
-    (io.s0_numSegs === effFillNumSegs) &&
-    (io.s0_macroHash === effFillMacroHash)
+    (s0_set === wSetW) &&
+    (s0_fullTag === wFullTagW) &&
+    (io.s0_endOffset === wEndOffsetW) &&
+    (io.s0_taken === wTakenW) &&
+    (io.s0_fsIsOff === wFsIsOffW) &&
+    (io.s0_numSegs === wNumSegsW) &&
+    (io.s0_macroHash === wMacroHashW)
 
   private val s1_validQ     = RegInit(false.B)
   private val s1_dupFilledQ = RegInit(false.B)
@@ -270,13 +278,13 @@ class SemantageTraceCache(implicit p: Parameters)
   private val s1_startEpoch = RegEnable(flushEpoch, s0_doRead)
 
   private val s1_sameAsFill = s1_validQ && fillDoWrite &&
-    (s1_setQ === fillSet) &&
-    (s1_fullTagQ === fillFullTag) &&
-    (s1_endOffsetQ === io.fillEndOffset) &&
-    (s1_takenQ === io.fillTaken) &&
-    (s1_fsIsOffQ === io.fillFsIsOff) &&
-    (s1_numSegsQ === effFillNumSegs) &&
-    (s1_macroHashQ === effFillMacroHash)
+    (s1_setQ === wSetW) &&
+    (s1_fullTagQ === wFullTagW) &&
+    (s1_endOffsetQ === wEndOffsetW) &&
+    (s1_takenQ === wTakenW) &&
+    (s1_fsIsOffQ === wFsIsOffW) &&
+    (s1_numSegsQ === wNumSegsW) &&
+    (s1_macroHashQ === wMacroHashW)
 
   when(io.coherencyFlush || io.s1_flush) {
     s1_validQ     := false.B
@@ -444,7 +452,11 @@ class SemantageTraceCache(implicit p: Parameters)
   /* --------------------------------------------------------------------------------------------------------------
      4. TFB / MTFB Commit & 1-Cycle FENCE.I / SFENCE.VMA Coherency Flush
      -------------------------------------------------------------------------------------------------------------- */
-  // 1-entry dup-snoop register for Macro-Block MTFB commits (commits after seg0 has left S2)
+  // 1-entry exact 4-way deduplicating pending buffer for Macro-Block MTFB commits.
+  // Eliminates multi-way hit duplicates mathematically with zero extra SRAM ports:
+  //   - Enqueue macro fill into macroPend* (never writes tagSram directly)
+  //   - On an idle tagSram read cycle, read all 4 ways of macroPendSet
+  //   - Next cycle, compare all 4 ways against the exact full key; write ONLY if no way matches!
   private val lastMacroFillValid   = RegInit(false.B)
   private val lastMacroFillTag     = RegInit(0.U((VAddrBits - 1).W))
   private val lastMacroFillNumSegs = RegInit(0.U(2.W))
@@ -456,7 +468,43 @@ class SemantageTraceCache(implicit p: Parameters)
     (lastMacroFillNumSegs === io.fillNumSegs) &&
     (lastMacroFillHash === io.fillMacroHash)
 
-  // Require verified S0->S1->S2 lookup key match for normal fills, or MTFB commit for 2/3-Taken Macro-Blocks
+  private val macroPendValid         = RegInit(false.B)
+  private val macroCheckS1Valid      = RegInit(false.B)
+  private val macroPendSet           = RegInit(0.U(TcSetBits.W))
+  private val macroPendFullTag       = RegInit(0.U((VAddrBits - 1).W))
+  private val macroPendEndOffset     = RegInit(0.U(CfiPositionWidth.W))
+  private val macroPendTaken         = RegInit(false.B)
+  private val macroPendFsIsOff       = RegInit(false.B)
+  private val macroPendNumSegs       = RegInit(0.U(2.W))
+  private val macroPendHash          = RegInit(0.U(8.W))
+  private val macroPendEpoch         = RegInit(0.U(TcEpochWidth.W))
+  private val macroPendUopCnt        = RegInit(0.U(6.W))
+  private val macroPendHasBr         = RegInit(false.B)
+  private val macroPendUops          = Reg(Vec(TcMaxUops, UInt(32.W)))
+  private val macroPendIsRvcMask     = RegInit(0.U(TcMaxUops.W))
+  private val macroPendPredTakenMask = RegInit(0.U(TcMaxUops.W))
+  private val macroPendEndOffsets    = Reg(Vec(TcMaxUops, UInt(CfiPositionWidth.W)))
+  private val macroPendBrAttrs       = Reg(Vec(TcMaxUops, new BranchAttribute))
+  private val macroPendSpeSummary    = RegInit(0.U(TcSpeSumWidth.W))
+
+  macroPendSetW := macroPendSet
+
+  private val macroCheckAnyHit = VecInit((0 until TcWays).map { w =>
+    val t = tagSram.io.r.resp.data(w)
+    validFF(macroPendSet)(w) &&
+      (t.epoch === flushEpoch) &&
+      (t.fullTag === macroPendFullTag) &&
+      (t.endOffset === macroPendEndOffset) &&
+      (t.taken === macroPendTaken) &&
+      (t.fsIsOff === macroPendFsIsOff) &&
+      (t.numSegs === macroPendNumSegs) &&
+      (t.macroHash === macroPendHash)
+  }).asUInt.orR
+
+  private val macroCommitWrite = io.enable && sramReady && !io.coherencyFlush &&
+    macroPendValid && macroCheckS1Valid && (macroPendEpoch === flushEpoch) && !macroCheckAnyHit
+
+  // Require verified S0->S1->S2 lookup key match for normal fills
   private val fillKeyMatch = s2_validQ &&
     (calcFullTag(s2_startPcQ) === fillFullTag) &&
     (s2_endOffsetQ === io.fillEndOffset) &&
@@ -467,47 +515,73 @@ class SemantageTraceCache(implicit p: Parameters)
   private val fillCountOk  = (io.fillUopCnt >= 1.U) && (io.fillUopCnt <= TcMaxUops.U)
   private val fillAntiPoll = (io.fillUopCnt >= 2.U) || io.fillHasBranch
   private val normalFillOk = !io.fillIsMacro && fillKeyMatch && !s2_hitOut && !s2_dupFilledQ && fillEpochOk
-  private val macroFillOk  = io.fillIsMacro && !io.coherencyFlush && !macroDupHit && (io.fillNumSegs >= 2.U)
-  fillDoWrite := io.enable && sramReady && io.fillValid && (normalFillOk || macroFillOk) &&
-    fillCountOk && fillAntiPoll
+  private val normalFillWrite = io.enable && sramReady && io.fillValid && normalFillOk &&
+    fillCountOk && fillAntiPoll && !macroCommitWrite
+  private val macroEnqOk = io.enable && sramReady && io.fillValid && io.fillIsMacro &&
+    !io.coherencyFlush && !macroDupHit && (io.fillNumSegs >= 2.U) && fillCountOk && fillAntiPoll && !macroPendValid
+
+  fillDoWrite := macroCommitWrite || normalFillWrite
+  macroCheckS0 := io.enable && sramReady && !io.coherencyFlush &&
+    macroPendValid && !macroCheckS1Valid && (macroPendEpoch === flushEpoch) &&
+    !s0_doRead && !io.s1_hold && !fillDoWrite
+
   private val fillDupSkip = io.enable && sramReady && io.fillValid &&
-    ((!io.fillIsMacro && fillKeyMatch && !s2_hitOut && s2_dupFilledQ && fillEpochOk) || (io.fillIsMacro && macroDupHit))
+    ((!io.fillIsMacro && fillKeyMatch && !s2_hitOut && s2_dupFilledQ && fillEpochOk) ||
+      (io.fillIsMacro && macroDupHit) ||
+      (macroPendValid && macroCheckS1Valid && macroCheckAnyHit))
   private val fillSquashed = io.enable && io.fillValid && !io.fillIsMacro && !s2_hitOut && !fillEpochOk
 
-  private val s1SameSetHit     = s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush && (fillSet === s1_setQ)
-  private val effPlruForVictim = Mux(s1SameSetHit, plruUpdate(plruFF(fillSet), s1_hitWay), plruFF(fillSet))
-  private val fillVictimWay    = plruVictim(effPlruForVictim, validFF(fillSet))
-  private val fillLineAddr     = Cat(fillSet, fillVictimWay)
-  private val fillCntM1        = (io.fillUopCnt - 1.U)(4, 0)
+  wSetW       := Mux(macroCommitWrite, macroPendSet, fillSet)
+  wFullTagW   := Mux(macroCommitWrite, macroPendFullTag, fillFullTag)
+  wEndOffsetW := Mux(macroCommitWrite, macroPendEndOffset, io.fillEndOffset)
+  wTakenW     := Mux(macroCommitWrite, macroPendTaken, io.fillTaken)
+  wFsIsOffW   := Mux(macroCommitWrite, macroPendFsIsOff, io.fillFsIsOff)
+  wNumSegsW   := Mux(macroCommitWrite, macroPendNumSegs, 1.U(2.W))
+  wMacroHashW := Mux(macroCommitWrite, macroPendHash, 0.U(8.W))
+
+  private val wUopCntW        = Mux(macroCommitWrite, macroPendUopCnt, io.fillUopCnt)
+  private val wHasBrW         = Mux(macroCommitWrite, macroPendHasBr, io.fillHasBranch)
+  private val wUopsW          = Mux(macroCommitWrite, macroPendUops, io.fillUops)
+  private val wIsRvcMaskW     = Mux(macroCommitWrite, macroPendIsRvcMask, io.fillIsRvcMask)
+  private val wPredTakenMaskW = Mux(macroCommitWrite, macroPendPredTakenMask, io.fillPredTakenMask)
+  private val wEndOffsetsW    = Mux(macroCommitWrite, macroPendEndOffsets, io.fillEndOffsets)
+  private val wBrAttrsW       = Mux(macroCommitWrite, macroPendBrAttrs, io.fillBrAttrs)
+  private val wSpeSummaryW    = Mux(macroCommitWrite, macroPendSpeSummary, io.fillSpeSummary)
+
+  private val s1SameSetHit     = s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush && (wSetW === s1_setQ)
+  private val effPlruForVictim = Mux(s1SameSetHit, plruUpdate(plruFF(wSetW), s1_hitWay), plruFF(wSetW))
+  private val fillVictimWay    = plruVictim(effPlruForVictim, validFF(wSetW))
+  private val fillLineAddr     = Cat(wSetW, fillVictimWay)
+  private val fillCntM1        = (wUopCntW - 1.U)(4, 0)
 
   private val fillTagEntry = Wire(new TcTagEntry)
-  fillTagEntry.fullTag   := fillFullTag
-  fillTagEntry.endOffset := io.fillEndOffset
-  fillTagEntry.taken     := io.fillTaken
-  fillTagEntry.fsIsOff   := io.fillFsIsOff
-  fillTagEntry.numSegs   := effFillNumSegs
-  fillTagEntry.macroHash := effFillMacroHash
+  fillTagEntry.fullTag   := wFullTagW
+  fillTagEntry.endOffset := wEndOffsetW
+  fillTagEntry.taken     := wTakenW
+  fillTagEntry.fsIsOff   := wFsIsOffW
+  fillTagEntry.numSegs   := wNumSegsW
+  fillTagEntry.macroHash := wMacroHashW
   fillTagEntry.uopCntM1  := fillCntM1
-  fillTagEntry.hasBr     := io.fillHasBranch
+  fillTagEntry.hasBr     := wHasBrW
   fillTagEntry.epoch     := flushEpoch
 
   private val fillBankAEntry = Wire(new TcDataBankEntry)
   private val fillBankBEntry = Wire(new TcDataBankEntry)
   for (k <- 0 until TcBankUops) {
-    fillBankAEntry.uops(k) := io.fillUops(k)
-    fillBankBEntry.uops(k) := io.fillUops(TcBankUops + k)
+    fillBankAEntry.uops(k) := wUopsW(k)
+    fillBankBEntry.uops(k) := wUopsW(TcBankUops + k)
   }
 
   private val fillSpeEntry = Wire(new TcSpeSidebandEntry)
-  fillSpeEntry.summary := io.fillSpeSummary
+  fillSpeEntry.summary := wSpeSummaryW
 
   private val fillMetaEntry = Wire(new TcMetaBankEntry)
-  fillMetaEntry.isRvcMask     := io.fillIsRvcMask
-  fillMetaEntry.predTakenMask := io.fillPredTakenMask
-  fillMetaEntry.endOffsets    := io.fillEndOffsets
-  fillMetaEntry.brAttrs       := io.fillBrAttrs
+  fillMetaEntry.isRvcMask     := wIsRvcMaskW
+  fillMetaEntry.predTakenMask := wPredTakenMaskW
+  fillMetaEntry.endOffsets    := wEndOffsetsW
+  fillMetaEntry.brAttrs       := wBrAttrsW
 
-  tagSram.io.w.apply(fillDoWrite, fillTagEntry, fillSet, UIntToOH(fillVictimWay, TcWays))
+  tagSram.io.w.apply(fillDoWrite, fillTagEntry, wSetW, UIntToOH(fillVictimWay, TcWays))
   dataBankA.io.w.apply(fillDoWrite, fillBankAEntry, fillLineAddr, 1.U(1.W))
   dataBankB.io.w.apply(fillDoWrite && fillCntM1(4), fillBankBEntry, fillLineAddr, 1.U(1.W))
   speSideband.io.w.apply(fillDoWrite, fillSpeEntry, fillLineAddr, 1.U(1.W))
@@ -517,6 +591,8 @@ class SemantageTraceCache(implicit p: Parameters)
     validFF.foreach(_ := 0.U)
     flushEpoch         := flushEpoch + 1.U
     lastMacroFillValid := false.B
+    macroPendValid     := false.B
+    macroCheckS1Valid  := false.B
   }.otherwise {
     when(!io.fastMode && s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush) {
       plruFF(s1_setQ) := plruUpdate(plruFF(s1_setQ), s1_hitWay)
@@ -524,15 +600,42 @@ class SemantageTraceCache(implicit p: Parameters)
       plruFF(s15_setQ) := plruUpdate(plruFF(s15_setQ), s15_hitWayQ)
     }
     when(fillDoWrite) {
-      validFF(fillSet) := validFF(fillSet) | UIntToOH(fillVictimWay, TcWays)
-      plruFF(fillSet)  := plruUpdate(effPlruForVictim, fillVictimWay)
-      when(io.fillIsMacro) {
+      validFF(wSetW) := validFF(wSetW) | UIntToOH(fillVictimWay, TcWays)
+      plruFF(wSetW)  := plruUpdate(effPlruForVictim, fillVictimWay)
+    }
+    // Macro pending-check state transitions
+    when(macroCheckS1Valid) {
+      macroCheckS1Valid := false.B
+      macroPendValid    := false.B
+      when(macroCommitWrite) {
         lastMacroFillValid   := true.B
-        lastMacroFillTag     := fillFullTag
-        lastMacroFillNumSegs := io.fillNumSegs
-        lastMacroFillHash    := io.fillMacroHash
+        lastMacroFillTag     := macroPendFullTag
+        lastMacroFillNumSegs := macroPendNumSegs
+        lastMacroFillHash    := macroPendHash
         lastMacroFillEpoch   := flushEpoch
       }
+    }.elsewhen(macroCheckS0) {
+      macroCheckS1Valid := true.B
+    }.elsewhen(macroPendValid && (macroPendEpoch =/= flushEpoch)) {
+      macroPendValid := false.B
+    }.elsewhen(macroEnqOk) {
+      macroPendValid         := true.B
+      macroPendSet           := fillSet
+      macroPendFullTag       := fillFullTag
+      macroPendEndOffset     := io.fillEndOffset
+      macroPendTaken         := io.fillTaken
+      macroPendFsIsOff       := io.fillFsIsOff
+      macroPendNumSegs       := io.fillNumSegs
+      macroPendHash          := io.fillMacroHash
+      macroPendEpoch         := flushEpoch
+      macroPendUopCnt        := io.fillUopCnt
+      macroPendHasBr         := io.fillHasBranch
+      macroPendUops          := io.fillUops
+      macroPendIsRvcMask     := io.fillIsRvcMask
+      macroPendPredTakenMask := io.fillPredTakenMask
+      macroPendEndOffsets    := io.fillEndOffsets
+      macroPendBrAttrs       := io.fillBrAttrs
+      macroPendSpeSummary    := io.fillSpeSummary
     }
   }
 

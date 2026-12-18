@@ -313,12 +313,27 @@ class Ftq(implicit p: Parameters) extends FtqModule
   prefetchQueue.io.enqFromShadow.bits.source := shadowPrefetcher.io.prefetchReq.bits.source
   shadowPrefetcher.io.prefetchReq.ready      := prefetchQueue.io.enqFromShadow.ready && !redirect.valid
 
+  // Phase 4 (Scheme A): Prefetch-side multi-segment sequencer matching coldSegIdx 1:1 for WayLookup lockstep
+  private val pfSegIdx        = RegInit(0.U(2.W))
+  private val pfEntry0        = entryQueue(pfPtr(0).value)
+  private val pfEntry1        = entryQueue(pfPtr(1).value)
+  private val pfEntry0IsMacro = pfEntry0.numSegs > 1.U
+  private val pfEntry1IsMacro = pfEntry1.numSegs > 1.U
+  private val pfSegEntry0     = WireInit(pfEntry0)
+  when(pfEntry0IsMacro && (pfSegIdx =/= 0.U)) {
+    pfSegEntry0.startPc     := Mux(pfSegIdx === 1.U, pfEntry0.seg1Pc, pfEntry0.seg2Pc)
+    pfSegEntry0.endPosition := Mux(pfSegIdx === 1.U, pfEntry0.seg1EndPos, pfEntry0.seg2EndPos)
+    pfSegEntry0.taken       := Mux(pfSegIdx === 1.U, pfEntry0.seg1Taken, pfEntry0.seg2Taken)
+  }
+
   prefetchQueue.io.fdip.entries.zipWithIndex.foreach { case (qPort, i) =>
-    qPort.bits := entryQueue(pfPtr(i).value)
     if (i == 0) {
+      qPort.bits  := pfSegEntry0
       qPort.valid := bpuPtr(0) > pfPtr(0) && !redirect.valid
     } else {
+      qPort.bits  := pfEntry1
       qPort.valid := bpuPtr(0) > pfPtr(0) && !redirect.valid &&
+        !pfEntry0IsMacro && !pfEntry1IsMacro && (pfSegIdx === 0.U) &&
         // to simplify ICache/Ifu bpuFlush logic, we ask the second fetch block to be flushed within Ftq,
         // so it must have passed the point of no return (override).
         // The first one may still be overridden, ICache/Ifu can flush it themselves.
@@ -336,15 +351,22 @@ class Ftq(implicit p: Parameters) extends FtqModule
   private val tcTargetPfPtr    = Mux(tcFastConsumeTwo, fetchPtr(2), fetchPtr(1))
   private val tcConsumeLastPtr = Mux(tcFastConsumeTwo, fetchPtr(1), fetchPtr(0))
 
-  when(io.toICache.toPrefetch.fire) {
-    val nextPf = pfPtr + prefetchQueue.io.deq.bits.numFdip
-    when(tcFastConsume && (nextPf <= tcConsumeLastPtr)) {
-      pfPtr := tcTargetPfPtr
+  private val pfAdvancingFdip  = io.toICache.toPrefetch.fire && (prefetchQueue.io.deq.bits.numFdip =/= 0.U)
+  private val pfStayingOnMacro = pfAdvancingFdip && pfEntry0IsMacro && ((pfSegIdx + 1.U) < pfEntry0.numSegs)
+  private val nextPfPtr        = Mux(pfStayingOnMacro, pfPtr, pfPtr + prefetchQueue.io.deq.bits.numFdip)
+  private val nextPfSeg        = Mux(pfStayingOnMacro, pfSegIdx + 1.U, 0.U(2.W))
+
+  when(pfAdvancingFdip) {
+    when(tcFastConsume && (nextPfPtr(0) <= tcConsumeLastPtr)) {
+      pfPtr    := tcTargetPfPtr
+      pfSegIdx := 0.U
     }.otherwise {
-      pfPtr := nextPf
+      pfPtr    := nextPfPtr
+      pfSegIdx := nextPfSeg
     }
   }.elsewhen(tcFastConsume && (pfPtr(0) <= tcConsumeLastPtr)) {
-    pfPtr := tcTargetPfPtr
+    pfPtr    := tcTargetPfPtr
+    pfSegIdx := 0.U
   }
 
   io.toICache.toPrefetch.valid := prefetchQueue.io.deq.valid
@@ -462,7 +484,8 @@ class Ftq(implicit p: Parameters) extends FtqModule
 
     when(redirect) {
       when(pfPtr >= ftqIdx) {
-        pfPtr := ftqIdx
+        pfPtr    := ftqIdx
+        pfSegIdx := 0.U
       }
       when(fetchPtr >= ftqIdx) {
         fetchPtr   := ftqIdx
@@ -523,6 +546,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
   when(redirect.valid) {
     val newFtqIdx = redirect.bits.newFtqIdx // redirect.newFtqIdx is a def, make it a val here to prevent dup logic
     Seq(bpuPtr, pfPtr, fetchPtr).foreach(_ := newFtqIdx)
+    pfSegIdx   := 0.U
     coldSegIdx := 0.U
     // nothing from newFtqIdx on has been written yet, so everything before it has passed the point of no return.
     // This is assigned after the s3 update above, so a redirect wins over it, as it does for the other pointers.
