@@ -365,7 +365,7 @@ class CtrlBlockImp(
   for ((pcMemIdx, i) <- pcMemRdIndexes("trace").zipWithIndex) {
     println(s"[CtrlBlock] pcMem read port for \"trace\" index $i: $pcMemIdx.")
     val traceValid = trace.toPcMem.blocks(i).valid
-    val traceOff = trace.io.out.toEncoder.blocks(i).bits.ftqOffset.getOrElse(0.U)
+    val traceOff   = RegEnable(trace.toPcMem.blocks(i).bits.ftqOffset.get, traceValid)
     pcMem.io.ren.get(pcMemIdx) := traceValid
     pcMem.io.raddr(pcMemIdx) := trace.toPcMem.blocks(i).bits.ftqIdx.get.value
     tracePcStart(i) := pcMem.io.rdata(pcMemIdx).adjustedBasePcUnGuard(traceOff)

@@ -38,13 +38,13 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
 
   private def calcIdx(pc: GuardedPc): UInt = {
     val raw = pc.unGuard.toUInt
-    raw(MacroBtbIdxBits + 1, 2) ^ raw(MacroBtbIdxBits * 2 + 1, MacroBtbIdxBits + 2)
+    raw(MacroBtbIdxBits, 1) ^ raw(MacroBtbIdxBits * 2, MacroBtbIdxBits + 1)
   }
 
   private def calcTag(pc: GuardedPc): UInt = {
     val raw = pc.unGuard.toUInt
-    raw(MacroBtbTagBits + MacroBtbIdxBits + 1, MacroBtbIdxBits + 2) ^
-      raw(MacroBtbTagBits + 1, 2)
+    raw(MacroBtbTagBits + MacroBtbIdxBits, MacroBtbIdxBits + 1) ^
+      raw(MacroBtbTagBits, 1)
   }
 
   private def calcMacroHash(seg1Pc: GuardedPc, seg2Pc: GuardedPc, numSegs: UInt): UInt = {

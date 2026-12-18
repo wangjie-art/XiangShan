@@ -157,7 +157,7 @@ class FtqToIfuTcPeekIO(implicit p: Parameters) extends FrontendBundle {
 }
 
 class FtqToIfuMacroMetaWrite(implicit p: Parameters) extends FrontendBundle {
-  val wen:       Bool = Bool()
+  val valid:     Bool = Bool()
   val ftqIdx:    UInt = UInt(log2Ceil(FtqSize).W)
   val numSegs:   UInt = UInt(2.W)
   val macroHash: UInt = UInt(8.W)
