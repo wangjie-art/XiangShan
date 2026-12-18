@@ -123,9 +123,11 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val enableTcTrueBypass =
     (frontendParameters.bpuParameters.semantageParameters.EnableTraceCache &&
       frontendParameters.bpuParameters.semantageParameters.EnableTcTrueBypass).B
-  // Phase 3.4: Bank by pc(6) ^ pc(5) so all sequential 64B blocks (+0x40) alternate banks & 32B taken targets balance 50/50
-  private def tcBankOf(pc: UInt): Bool = pc(6) ^ pc(5)
+  // Phase 3.5: Bank by pc(6) ^ pc(5) ^ pc(4) so 64B seq, 32B taken, & 16B RVC taken targets balance 50/50
+  private def tcBankOf(pc: UInt): Bool = pc(6) ^ pc(5) ^ pc(4)
   private val tcFastS0Fire0     = WireInit(false.B)
+  private val tcFastS0Bank1Fire = WireInit(false.B)
+  private val tcFastS0SamePcFire = WireInit(false.B)
   private val tcFastS0Fire1     = WireInit(false.B)
   private val tcFastS0Squash    = WireInit(false.B)
   private val tcFastS0Req0      = WireInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
@@ -185,7 +187,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val s0_coldTcBank = tcBankOf(s0_fetchBlock(0).startVAddr.toUInt)
   traceCacheBanks.zipWithIndex.foreach { case (tc, b) =>
     val fastProbe0 = tcFastS0Fire0 && (tcFastS0Bank0 === b.B)
-    val fastProbe1 = tcFastS0Fire1 && (tcFastS0Bank1 === b.B)
+    val fastProbe1 = tcFastS0Bank1Fire && (tcFastS0Bank1 === b.B)
     val fastProbe  = fastProbe0 || fastProbe1
     val fastReq    = Mux(fastProbe0, tcFastS0Req0, tcFastS0Req1)
     tc.io.enable         := frontendParameters.bpuParameters.semantageParameters.EnableTraceCache.B
@@ -595,18 +597,22 @@ class Ifu(implicit p: Parameters) extends IfuModule
     !s0_prevEndIsHalfRvi && !s1_prevEndHalfRviInfo.valid && !s2_prevEndIsHalfRviInfo.valid && !wbValidWire
   private val coldPipeEmpty = io.fromICache.mainPipeEmpty && ifuColdEmpty
 
-  private val tcMissValidReg  = RegInit(false.B)
-  private val tcMissFtqIdxReg = RegInit(0.U.asTypeOf(new FtqPtr))
-  private val tcFastS1Valid0  = RegInit(false.B)
-  private val tcFastS1Valid1  = RegInit(false.B)
-  private val tcFastS1Req0    = RegInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
-  private val tcFastS1Req1    = RegInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
-  private val tcFastS1Bank0   = RegInit(false.B)
-  private val tcFastS15Valid0 = RegInit(false.B)
-  private val tcFastS15Valid1 = RegInit(false.B)
-  private val tcFastS15Req0   = RegInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
-  private val tcFastS15Req1   = RegInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
-  private val tcFastS15Bank0  = RegInit(false.B)
+  private val tcMissValidReg   = RegInit(false.B)
+  private val tcMissFtqIdxReg  = RegInit(0.U.asTypeOf(new FtqPtr))
+  private val tcTooBigValidReg = RegInit(false.B)
+  private val tcTooBigPcReg    = RegInit(0.U(VAddrBits.W))
+  private val tcFastS1Valid0   = RegInit(false.B)
+  private val tcFastS1Valid1   = RegInit(false.B)
+  private val tcFastS1SamePc   = RegInit(false.B)
+  private val tcFastS1Req0     = RegInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
+  private val tcFastS1Req1     = RegInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
+  private val tcFastS1Bank0    = RegInit(false.B)
+  private val tcFastS15Valid0  = RegInit(false.B)
+  private val tcFastS15Valid1  = RegInit(false.B)
+  private val tcFastS15SamePc  = RegInit(false.B)
+  private val tcFastS15Req0    = RegInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
+  private val tcFastS15Req1    = RegInit(0.U.asTypeOf(new FtqToIfuTcPeekEntry))
+  private val tcFastS15Bank0   = RegInit(false.B)
 
   private val tcPeek = fromFtq.tcPeek.req
   private val tcPeek0 = tcPeek(0)
@@ -634,9 +640,21 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val tcFastS15ValidBank0 = Mux(tcFastS15Bank0, traceCacheBanks(1).io.s15_validOut, traceCacheBanks(0).io.s15_validOut)
   private val tcFastS15HitBank0   = Mux(tcFastS15Bank0, traceCacheBanks(1).io.s15_hitOut,   traceCacheBanks(0).io.s15_hitOut)
   private val tcFastS15Cnt0       = Mux(tcFastS15Bank0, traceCacheBanks(1).io.s15_uopCntM1Out, traceCacheBanks(0).io.s15_uopCntM1Out) +& 1.U
-  private val tcFastS15ValidBank1 = Mux(tcFastS15Bank0, traceCacheBanks(0).io.s15_validOut, traceCacheBanks(1).io.s15_validOut)
-  private val tcFastS15HitBank1   = Mux(tcFastS15Bank0, traceCacheBanks(0).io.s15_hitOut,   traceCacheBanks(1).io.s15_hitOut)
-  private val tcFastS15Cnt1       = Mux(tcFastS15Bank0, traceCacheBanks(0).io.s15_uopCntM1Out, traceCacheBanks(1).io.s15_uopCntM1Out) +& 1.U
+  private val tcFastS15ValidBank1 = Mux(
+    tcFastS15SamePc,
+    tcFastS15ValidBank0,
+    Mux(tcFastS15Bank0, traceCacheBanks(0).io.s15_validOut, traceCacheBanks(1).io.s15_validOut)
+  )
+  private val tcFastS15HitBank1 = Mux(
+    tcFastS15SamePc,
+    tcFastS15HitBank0,
+    Mux(tcFastS15Bank0, traceCacheBanks(0).io.s15_hitOut, traceCacheBanks(1).io.s15_hitOut)
+  )
+  private val tcFastS15Cnt1 = Mux(
+    tcFastS15SamePc,
+    tcFastS15Cnt0,
+    Mux(tcFastS15Bank0, traceCacheBanks(0).io.s15_uopCntM1Out, traceCacheBanks(1).io.s15_uopCntM1Out) +& 1.U
+  )
 
   private val tcFastS15Hit0 = tcFastS15Valid0 && !tcFastS15Flush0 && tcFastS15MatchesHead0 &&
     tcFastS15ValidBank0 && tcFastS15HitBank0
@@ -669,10 +687,14 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val tcFastS15Cnt      = tcFastS15Valid0.asUInt +& tcFastS15Valid1.asUInt
   private val tcFastInFlightCnt = tcFastS1Cnt +& tcFastS15Cnt
 
-  // Bandwidth-aware yield: only yield to Cold Path 2-fetch when idle AND head pair hits a same-bank conflict
+  // Bandwidth-aware yield: only yield to Cold Path 2-fetch when idle AND head pair hits a non-self-loop same-bank conflict
+  private val tcPeek01SamePc =
+    (tcPeek1.startVAddr.toUInt === tcPeek0.startVAddr.toUInt) &&
+      (tcPeek1.endOffset === tcPeek0.endOffset) &&
+      (tcPeek1.taken === tcPeek0.taken)
   private val tcPeek01SameBank = tcBankOf(tcPeek0.startVAddr.toUInt) === tcBankOf(tcPeek1.startVAddr.toUInt)
   private val tcShouldYieldToTwoFetch =
-    (tcFastInFlightCnt === 0.U) && tcPeek01SameBank &&
+    (tcFastInFlightCnt === 0.U) && tcPeek01SameBank && !tcPeek01SamePc &&
       io.fromICache.wayLookupCanTwoFetch && fromFtq.tcPeek.rawTwoFetchValid && (tcPeek0.endOffset < 16.U)
 
   private val tcFastS0MissBlocked = (tcFastInFlightCnt === 0.U) && tcMissValidReg && (tcPeek0.ftqIdx === tcMissFtqIdxReg)
@@ -692,11 +714,19 @@ class Ifu(implicit p: Parameters) extends IfuModule
     3.U -> tcPeek(4),
     4.U -> tcPeek(5)
   ))
-  tcFastS0Bank0  := tcBankOf(tcFastS0Req0.startVAddr.toUInt)
-  tcFastS0Bank1  := tcBankOf(tcFastS0Req1.startVAddr.toUInt)
-  tcFastS0Fire0  := tcFastMode && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked
-  tcFastS0Fire1  := tcFastS0Fire0 && tcPeekEligible(tcFastS0Req1) && (tcFastS0Bank0 =/= tcFastS0Bank1)
-  tcFastS0Squash := false.B
+  private val tcFastS0SamePc =
+    (tcFastS0Req1.startVAddr.toUInt === tcFastS0Req0.startVAddr.toUInt) &&
+      (tcFastS0Req1.endOffset === tcFastS0Req0.endOffset) &&
+      (tcFastS0Req1.taken === tcFastS0Req0.taken)
+  private val tcFastS0SamePcAllowed =
+    tcFastS0SamePc && !(tcTooBigValidReg && (tcFastS0Req0.startVAddr.toUInt === tcTooBigPcReg))
+  tcFastS0Bank0      := tcBankOf(tcFastS0Req0.startVAddr.toUInt)
+  tcFastS0Bank1      := tcBankOf(tcFastS0Req1.startVAddr.toUInt)
+  tcFastS0Fire0      := tcFastMode && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked
+  tcFastS0Bank1Fire  := tcFastS0Fire0 && tcPeekEligible(tcFastS0Req1) && (tcFastS0Bank0 =/= tcFastS0Bank1)
+  tcFastS0SamePcFire := tcFastS0Fire0 && tcPeekEligible(tcFastS0Req1) && tcFastS0SamePcAllowed
+  tcFastS0Fire1      := tcFastS0Bank1Fire || tcFastS0SamePcFire
+  tcFastS0Squash     := false.B
 
   // 3.0 GHz STA: Pure-FF / SRAM-free ICacheMainPipe hold! Drops on the exact cycle F1.5 detects a miss (zero extra bubble).
   io.fromICache.tcFastHoldMainPipe := tcFastS0Fire0 || tcFastS1Valid0 || (tcFastS15Valid0 && !tcFastS15Miss0)
@@ -704,35 +734,52 @@ class Ifu(implicit p: Parameters) extends IfuModule
   when(tcFastHardFlush || tcFastS15Miss0 || tcFastS15Flush0 || tcFastS15PartialDrop) {
     tcFastS1Valid0 := false.B
     tcFastS1Valid1 := false.B
+    tcFastS1SamePc := false.B
   }.elsewhen(tcFastS15Hold) {
     tcFastS1Valid0 := tcFastS1Valid0
     tcFastS1Valid1 := tcFastS1Valid1
+    tcFastS1SamePc := tcFastS1SamePc
   }.elsewhen(tcFastS0Fire0) {
     tcFastS1Valid0 := true.B
     tcFastS1Valid1 := tcFastS0Fire1
+    tcFastS1SamePc := tcFastS0SamePcFire
     tcFastS1Req0   := tcFastS0Req0
     tcFastS1Req1   := tcFastS0Req1
     tcFastS1Bank0  := tcFastS0Bank0
   }.otherwise {
     tcFastS1Valid0 := false.B
     tcFastS1Valid1 := false.B
+    tcFastS1SamePc := false.B
   }
 
   when(tcFastHardFlush || tcFastS15Flush0 || tcFastS15Miss0 || tcFastS15PartialDrop) {
     tcFastS15Valid0 := false.B
     tcFastS15Valid1 := false.B
+    tcFastS15SamePc := false.B
   }.elsewhen(tcFastS15Hold) {
     tcFastS15Valid0 := true.B
     tcFastS15Valid1 := tcFastS15Valid1
+    tcFastS15SamePc := tcFastS15SamePc
   }.elsewhen(tcFastS1Valid0 && !tcFastS1Flush) {
     tcFastS15Valid0 := true.B
     tcFastS15Valid1 := tcFastS1Valid1 && !tcFastS1Flush1
+    tcFastS15SamePc := tcFastS1SamePc && !tcFastS1Flush1
     tcFastS15Req0   := tcFastS1Req0
     tcFastS15Req1   := tcFastS1Req1
     tcFastS15Bank0  := tcFastS1Bank0
   }.otherwise {
     tcFastS15Valid0 := false.B
     tcFastS15Valid1 := false.B
+    tcFastS15SamePc := false.B
+  }
+
+  when(tcFastHardFlush) {
+    tcTooBigValidReg := false.B
+  }.elsewhen(tcFastS15Hit0 && (tcFastS15Cnt0 > 16.U)) {
+    tcTooBigValidReg := true.B
+    tcTooBigPcReg    := tcFastS15Req0.startVAddr.toUInt
+  }.elsewhen(tcFastS15Hit0 && (tcFastS15Cnt0 <= 16.U) && (tcFastS15Req0.startVAddr.toUInt === tcTooBigPcReg)) {
+    tcTooBigValidReg := false.B
   }
 
   when(backendRedirect || wbRedirect.valid || uncacheRedirect.valid || !coldPipeEmpty) {
@@ -752,25 +799,26 @@ class Ifu(implicit p: Parameters) extends IfuModule
   s2_tcFastValid := ValidHold(tcFastS15Fire, io.toIBuffer.fire && s2_tcFastValid, s2_tcFastFlush)
   private val s2_tcFastReq0     = RegEnable(tcFastS15Req0, tcFastS15Fire)
   private val s2_tcFastReq1     = RegEnable(tcFastS15Req1, tcFastS15Fire)
-  private val s2_tcFastBank0    = RegEnable(tcFastS15Bank0, tcFastS15Fire)
-  private val s2_tcFastDualReg  = RegEnable(tcFastS15DualFire, false.B, tcFastS15Fire)
-  private val s2_tcFastCnt0Reg  = RegEnable(tcFastS15Cnt0, tcFastS15Fire)
-  private val s2_tcFastCntReg   = RegEnable(tcFastS15UopCnt, tcFastS15Fire)
+  private val s2_tcFastBank0     = RegEnable(tcFastS15Bank0, tcFastS15Fire)
+  private val s2_tcFastSamePcReg = RegEnable(tcFastS15SamePc, false.B, tcFastS15Fire)
+  private val s2_tcFastDualReg   = RegEnable(tcFastS15DualFire, false.B, tcFastS15Fire)
+  private val s2_tcFastCnt0Reg   = RegEnable(tcFastS15Cnt0, tcFastS15Fire)
+  private val s2_tcFastCntReg    = RegEnable(tcFastS15UopCnt, tcFastS15Fire)
   s2_tcFastDual   := s2_tcFastDualReg
   s2_tcFastUopCnt := s2_tcFastCntReg
   private val s2_tcFastToIBufValid = s2_tcFastValid && !s2_tcFastFlush
 
-  // 3.0 GHz Dual-Bank Merge (16:1 Bank-A-only merge mux + 4:1 IBuffer align mux) -> IBuffer & BPU SPE
+  // 3.0 GHz Dual-Bank + Same-PC 2x Replay Merge (16:1 Bank-A-only merge mux + 4:1 IBuffer align mux) -> IBuffer & BPU SPE
   private val s2_tcB0Uops   = Mux(s2_tcFastBank0, traceCacheBanks(1).io.s2_uops, traceCacheBanks(0).io.s2_uops)
-  private val s2_tcB1Uops   = Mux(s2_tcFastBank0, traceCacheBanks(0).io.s2_uops, traceCacheBanks(1).io.s2_uops)
+  private val s2_tcB1Uops   = Mux(s2_tcFastSamePcReg, s2_tcB0Uops, Mux(s2_tcFastBank0, traceCacheBanks(0).io.s2_uops, traceCacheBanks(1).io.s2_uops))
   private val s2_tcB0IsRvc  = VecInit(Mux(s2_tcFastBank0, traceCacheBanks(1).io.s2_isRvcMask, traceCacheBanks(0).io.s2_isRvcMask).asBools)
-  private val s2_tcB1IsRvc  = VecInit(Mux(s2_tcFastBank0, traceCacheBanks(0).io.s2_isRvcMask, traceCacheBanks(1).io.s2_isRvcMask).asBools)
+  private val s2_tcB1IsRvc  = Mux(s2_tcFastSamePcReg, s2_tcB0IsRvc, VecInit(Mux(s2_tcFastBank0, traceCacheBanks(0).io.s2_isRvcMask, traceCacheBanks(1).io.s2_isRvcMask).asBools))
   private val s2_tcB0EndOff = Mux(s2_tcFastBank0, traceCacheBanks(1).io.s2_endOffsets, traceCacheBanks(0).io.s2_endOffsets)
-  private val s2_tcB1EndOff = Mux(s2_tcFastBank0, traceCacheBanks(0).io.s2_endOffsets, traceCacheBanks(1).io.s2_endOffsets)
+  private val s2_tcB1EndOff = Mux(s2_tcFastSamePcReg, s2_tcB0EndOff, Mux(s2_tcFastBank0, traceCacheBanks(0).io.s2_endOffsets, traceCacheBanks(1).io.s2_endOffsets))
   private val s2_tcB0BrAttr = Mux(s2_tcFastBank0, traceCacheBanks(1).io.s2_brAttrs, traceCacheBanks(0).io.s2_brAttrs)
-  private val s2_tcB1BrAttr = Mux(s2_tcFastBank0, traceCacheBanks(0).io.s2_brAttrs, traceCacheBanks(1).io.s2_brAttrs)
+  private val s2_tcB1BrAttr = Mux(s2_tcFastSamePcReg, s2_tcB0BrAttr, Mux(s2_tcFastBank0, traceCacheBanks(0).io.s2_brAttrs, traceCacheBanks(1).io.s2_brAttrs))
   private val s2_tcB0Spe    = Mux(s2_tcFastBank0, traceCacheBanks(1).io.s2_speSummary, traceCacheBanks(0).io.s2_speSummary)
-  private val s2_tcB1Spe    = Mux(s2_tcFastBank0, traceCacheBanks(0).io.s2_speSummary, traceCacheBanks(1).io.s2_speSummary)
+  private val s2_tcB1Spe    = Mux(s2_tcFastSamePcReg, s2_tcB0Spe, Mux(s2_tcFastBank0, traceCacheBanks(0).io.s2_speSummary, traceCacheBanks(1).io.s2_speSummary))
 
   private val s2_tcB1UopsLo   = VecInit(s2_tcB1Uops.take(16))
   private val s2_tcB1IsRvcLo  = VecInit(s2_tcB1IsRvc.take(16))
@@ -833,13 +881,15 @@ class Ifu(implicit p: Parameters) extends IfuModule
   XSPerfAccumulate("tc_fast_miss", tcFastS15Miss0)
   XSPerfAccumulate("tc_fast_to_ibuffer", io.toIBuffer.fire && s2_tcFastValid)
   XSPerfAccumulate("tc_fast_dual_to_ibuffer", io.toIBuffer.fire && s2_tcFastValid && s2_tcFastDual)
+  XSPerfAccumulate("tc_fast_samepc_dual_probe", tcFastS0SamePcFire)
+  XSPerfAccumulate("tc_fast_samepc_dual_consume", tcFastS15DualFire && tcFastS15SamePc)
   XSPerfAccumulate("tc_fast_yield_two_fetch", tcFastMode && tcShouldYieldToTwoFetch)
 
-  /* ** Wangjie Rev 4.0 + Phase 3.3 Dual-Bank TC-1K Hot-Path Bypass, Self-Check & Cold TFB Commit ** */
+  /* ** Wangjie Rev 4.0 + Phase 3.5 Dual-Bank + Same-PC 2x TC-1K Hot-Path Bypass, Self-Check & Cold TFB Commit ** */
   private val tcFastPipelineActive = tcFastS0Fire0 || tcFastS1Valid0 || tcFastS15Valid0
   traceCacheBanks.zipWithIndex.foreach { case (tc, b) =>
     val isS15Bank0 = tcFastS15Valid0 && (tcFastS15Bank0 === b.B)
-    val isS15Bank1 = tcFastS15Valid1 && ((!tcFastS15Bank0) === b.B)
+    val isS15Bank1 = tcFastS15Valid1 && !tcFastS15SamePc && ((!tcFastS15Bank0) === b.B)
     tc.io.fastMode     := tcFastPipelineActive
     tc.io.fastS15Fire  := (isS15Bank0 && tcFastS15Fire) || (isS15Bank1 && tcFastS15DualFire)
     tc.io.fastS15Hold  := tcFastS15Hold
@@ -849,7 +899,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
     tc.io.s1_hold      := tcFastS15Hold
     tc.io.s1_flush     := Mux(
       tcFastS1Valid0,
-      Mux(tcFastS1Valid1 && ((!tcFastS1Bank0) === b.B), tcFastS1Flush1, tcFastS1Flush),
+      Mux(tcFastS1Valid1 && !tcFastS1SamePc && ((!tcFastS1Bank0) === b.B), tcFastS1Flush1, tcFastS1Flush),
       s1_flush
     )
     tc.io.s2_fire      := s2_fire
