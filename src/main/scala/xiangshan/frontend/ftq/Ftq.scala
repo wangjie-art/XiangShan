@@ -138,7 +138,8 @@ class Ftq(implicit p: Parameters) extends FtqModule
   // Wangjie SEMANTAGE Lookahead 64-entry FTQ Multi-Slot Trajectory & Intra-Block Partial Rollback Table
   private val enableFtqPartialRollback =
     frontendParameters.bpuParameters.semantageParameters.EnableFtqPartialRollback.B
-  private val slotTrajQueue = RegInit(VecInit.fill(FtqSize)(0.U.asTypeOf(new SemantageFtqSlotTraj)))
+  private val slotTrajQueue  = RegInit(VecInit.fill(FtqSize)(0.U.asTypeOf(new SemantageFtqSlotTraj)))
+  private val macroHashQueue = RegInit(VecInit.fill(FtqSize)(0.U(8.W)))
 
   // perfQueue stores information for performance monitoring. These queues should not exist in hardware
   private val perfQueue = Reg(Vec(FtqSize, new PerfMeta))
@@ -228,6 +229,14 @@ class Ftq(implicit p: Parameters) extends FtqModule
     entryQueue(predictionPtr.value).startPc     := prediction.bits.startPc
     entryQueue(predictionPtr.value).taken       := prediction.bits.taken
     entryQueue(predictionPtr.value).endPosition := prediction.bits.endPosition
+    entryQueue(predictionPtr.value).numSegs     := prediction.bits.numSegs
+    entryQueue(predictionPtr.value).seg1Pc      := prediction.bits.seg1Pc
+    entryQueue(predictionPtr.value).seg2Pc      := prediction.bits.seg2Pc
+    entryQueue(predictionPtr.value).seg1EndPos  := prediction.bits.seg1EndPos
+    entryQueue(predictionPtr.value).seg2EndPos  := prediction.bits.seg2EndPos
+    entryQueue(predictionPtr.value).seg1Taken   := prediction.bits.seg1Taken
+    entryQueue(predictionPtr.value).seg2Taken   := prediction.bits.seg2Taken
+    macroHashQueue(predictionPtr.value)         := prediction.bits.macroHash
 
     slotTrajQueue(predictionPtr.value).condSlotMask      := prediction.bits.condSlotMask
     slotTrajQueue(predictionPtr.value).predDirMask       := prediction.bits.predDirMask
@@ -356,14 +365,28 @@ class Ftq(implicit p: Parameters) extends FtqModule
 
   prefetchQueue.io.deq.ready := io.toICache.toPrefetch.ready
 
+  // Phase 4 (Scheme A): Cold-path multi-segment ICache fetch sequencer (TC misses on 2/3-Taken Macro-Blocks)
+  private val coldSegIdx        = RegInit(0.U(2.W))
+  private val coldEntry0        = entryQueue(fetchPtr(0).value)
+  private val coldEntry1        = entryQueue(fetchPtr(1).value)
+  private val coldEntry0IsMacro = coldEntry0.numSegs > 1.U
+  private val coldEntry1IsMacro = coldEntry1.numSegs > 1.U
+  private val coldSegEntry0     = WireInit(coldEntry0)
+  when(coldEntry0IsMacro && (coldSegIdx =/= 0.U)) {
+    coldSegEntry0.startPc     := Mux(coldSegIdx === 1.U, coldEntry0.seg1Pc, coldEntry0.seg2Pc)
+    coldSegEntry0.endPosition := Mux(coldSegIdx === 1.U, coldEntry0.seg1EndPos, coldEntry0.seg2EndPos)
+    coldSegEntry0.taken       := Mux(coldSegIdx === 1.U, coldEntry0.seg1Taken, coldEntry0.seg2Taken)
+  }
+
   // fetch
   private val fetchReq = VecInit(
-    Wire(new FtqFetchReq).fromFtqEntry(entryQueue(fetchPtr(0).value)),
-    Wire(new FtqFetchReq).fromFtqEntry(entryQueue(fetchPtr(1).value))
+    Wire(new FtqFetchReq).fromFtqEntry(coldSegEntry0),
+    Wire(new FtqFetchReq).fromFtqEntry(coldEntry1)
   )
 
   // as in 2-prefetch, the second fetch block must have passed the point of no return
   private val rawTwoFetchValid = passedPnr(fetchPtr(1)) &&
+    !coldEntry0IsMacro && !coldEntry1IsMacro && (coldSegIdx === 0.U) &&
     (fetchReq(0).size +& fetchReq(1).size) <= FetchBlockInstNum.U && // the unit of fetchReq size is half-word
     fetchReq(0).vPageNumber === fetchReq(1).vPageNumber &&
     !(hasBackendFlag && (backendFlagPtr === fetchPtr(0) || backendFlagPtr === fetchPtr(1)))
@@ -389,25 +412,40 @@ class Ftq(implicit p: Parameters) extends FtqModule
     }
   }
 
-  // Phase 3.3: Expose FTQ fetchPtr(0..5) peek + rawTwoFetchValid for 3.0 GHz Dual-Bank TC-1K Fast Path
+  // Phase 3.3 / 4: Expose FTQ fetchPtr(0..5) peek + rawTwoFetchValid + Macro metadata for 3.0 GHz TC Fast Path
   io.toIfu.tcPeek.rawTwoFetchValid := rawTwoFetchValid
   io.toIfu.tcPeek.req.zipWithIndex.foreach { case (peek, i) =>
-    val ptr = fetchPtr(0) + i.U
-    val req = Wire(new FtqFetchReq).fromFtqEntry(entryQueue(ptr.value))
+    val ptr   = fetchPtr(0) + i.U
+    val entry = entryQueue(ptr.value)
+    val req   = Wire(new FtqFetchReq).fromFtqEntry(entry)
     peek.valid := bpuPtr(0) > ptr && !redirect.valid &&
-      distanceBetween(ptr, commitPtr(0)) < (FtqSize - 1).U
+      distanceBetween(ptr, commitPtr(0)) < (FtqSize - 1).U &&
+      (if (i == 0) coldSegIdx === 0.U else true.B)
     peek.startVAddr          := req.startVAddr
     peek.taken               := req.taken
     peek.endOffset           := getFtqOffset(req.startVAddr, req.endPosition)
     peek.ftqIdx              := ptr
+    peek.numSegs             := entry.numSegs
+    peek.macroHash           := macroHashQueue(ptr.value)
     peek.hasBackendException := backendFlagPtr === ptr && backendException.hasException
     peek.hasSatpFlush        := backendFlagPtr === ptr && hasSatpFlush
   }
 
+  io.toIfu.macroMetaWrite.valid     := (prediction.fire || bpuS2Redirect || bpuS3Redirect) && !redirect.valid
+  io.toIfu.macroMetaWrite.ftqIdx    := predictionPtr.value
+  io.toIfu.macroMetaWrite.numSegs   := prediction.bits.numSegs
+  io.toIfu.macroMetaWrite.macroHash := prediction.bits.macroHash
+
   when(io.toICache.toMainPipe.fire) {
-    fetchPtr := Mux(io.fromICache.fromMainPipe.realTwoFetchValid, fetchPtr + 2.U, fetchPtr + 1.U)
+    when(coldEntry0IsMacro && ((coldSegIdx + 1.U) < coldEntry0.numSegs)) {
+      coldSegIdx := coldSegIdx + 1.U
+    }.otherwise {
+      coldSegIdx := 0.U
+      fetchPtr   := Mux(io.fromICache.fromMainPipe.realTwoFetchValid, fetchPtr + 2.U, fetchPtr + 1.U)
+    }
   }.elsewhen(tcFastConsume) {
-    fetchPtr := Mux(tcFastConsumeTwo, fetchPtr + 2.U, fetchPtr + 1.U)
+    coldSegIdx := 0.U
+    fetchPtr   := Mux(tcFastConsumeTwo, fetchPtr + 2.U, fetchPtr + 1.U)
   }
 
   // bpu override fetch/pf ptr
@@ -425,18 +463,22 @@ class Ftq(implicit p: Parameters) extends FtqModule
         pfPtr := ftqIdx
       }
       when(fetchPtr >= ftqIdx) {
-        fetchPtr := ftqIdx
+        fetchPtr   := ftqIdx
+        coldSegIdx := 0.U
       }
     }
   }
 
   // --------------------------------------------------------------------------------
-  // Interaction with backend
+  // Interaction with backend (strictly 1W pcMem write port)
   // --------------------------------------------------------------------------------
 
   io.toBackend.wen     := (prediction.fire || bpuS2Redirect || bpuS3Redirect) && !redirect.valid
   io.toBackend.ftqIdx  := predictionPtr.value
   io.toBackend.startPc := prediction.bits.startPc
+  io.toBackend.numSegs := prediction.bits.numSegs
+  io.toBackend.seg1Pc  := prediction.bits.seg1Pc
+  io.toBackend.seg2Pc  := prediction.bits.seg2Pc
 
   // --------------------------------------------------------------------------------
   // Redirect from backend and IFU
@@ -456,6 +498,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
   private val redCallBrPc       = getCfiPcFromPosition(entryQueue(redFtqIdx).startPc, redFirstCallPos).unGuard
   private val redDoPartialRollback =
     backendRedirect.valid && backendRedirect.bits.isMisPred && enableFtqPartialRollback &&
+      (entryQueue(redFtqIdx).numSegs <= 1.U) &&
       (redPreservedSlots.orR || redPreservedCalls.orR)
 
   when(redDoPartialRollback) {
@@ -478,6 +521,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
   when(redirect.valid) {
     val newFtqIdx = redirect.bits.newFtqIdx // redirect.newFtqIdx is a def, make it a val here to prevent dup logic
     Seq(bpuPtr, pfPtr, fetchPtr).foreach(_ := newFtqIdx)
+    coldSegIdx := 0.U
     // nothing from newFtqIdx on has been written yet, so everything before it has passed the point of no return.
     // This is assigned after the s3 update above, so a redirect wins over it, as it does for the other pointers.
     pnrPtr := newFtqIdx
@@ -503,6 +547,8 @@ class Ftq(implicit p: Parameters) extends FtqModule
   io.toBpu.partialRollbackHasCall  := redDoPartialRollback && redPreservedCalls.orR
   io.toBpu.partialCallBrPc         := redCallBrPc
   io.toBpu.partialCallRetPc        := PcInit(redCallBrPc.toUInt + 4.U)
+  io.toBpu.macroMispred.valid      := backendRedirect.valid && backendRedirect.bits.isMisPred && (entryQueue(redFtqIdx).numSegs > 1.U)
+  io.toBpu.macroMispred.seg0Pc     := entryQueue(redFtqIdx).startPc
 
   resolveQueue.io.backendRedirect    := backendRedirect.valid
   resolveQueue.io.backendRedirectPtr := backendRedirect.bits.ftqIdx
@@ -511,7 +557,11 @@ class Ftq(implicit p: Parameters) extends FtqModule
   // Resolve and train BPU
   // --------------------------------------------------------------------------------
 
-  resolveQueue.io.backendResolve := io.fromBackend.resolve
+  resolveQueue.io.backendResolve.zip(io.fromBackend.resolve).foreach { case (dst, src) =>
+    val isMacroNonSeg0 = (entryQueue(src.bits.ftqIdx.value).numSegs > 1.U) && src.bits.ftqOffset(4)
+    dst.valid := src.valid && !isMacroNonSeg0
+    dst.bits  := src.bits
+  }
   resolveQueue.io.ifuResolve     := ifuResolve
 
   private val trainCache      = RegInit(0.U.asTypeOf(Valid(new BpuTrain)))
@@ -602,7 +652,8 @@ class Ftq(implicit p: Parameters) extends FtqModule
     ))
     val curPerfMeta = WireInit(lastPerfMeta)
 
-    when(branch.valid) {
+    val isMacroNonSeg0 = (entryQueue(ftqIdx).numSegs > 1.U) && branch.bits.ftqOffset(4)
+    when(branch.valid && !isMacroNonSeg0) {
       val newBranchInfo = Wire(new BranchInfo)
       newBranchInfo.fromResolve(branch.bits)
 
@@ -653,6 +704,85 @@ class Ftq(implicit p: Parameters) extends FtqModule
 
   io.toBpu.commit.valid     := commit
   io.toBpu.commit.bits.meta := metaQueueCommit(commitPtr(0).value)
+
+  // Phase 4 (Scheme A): Architectural commit-stream 2/3-Taken Macro-Block chain builder
+  private val mcLen        = RegInit(0.U(2.W))
+  private val mcSeg0Pc     = RegInit(GuardedPcInit(0.U(GuardedVAddrBits.W)))
+  private val mcSeg0EndPos = RegInit(0.U(CfiPositionWidth.W))
+  private val mcSeg1Pc     = RegInit(GuardedPcInit(0.U(GuardedVAddrBits.W)))
+  private val mcSeg1EndPos = RegInit(0.U(CfiPositionWidth.W))
+
+  private val c0Entry     = entryQueue(commitPtr(0).value)
+  private val c0Attr      = metaQueueCommit(commitPtr(0).value).attribute
+  private val c0Off       = getFtqOffset(c0Entry.startPc.unGuard, c0Entry.endPosition)
+  private val c0HasNext   = bpuPtr(0) > commitPtr(1)
+  private val c0NextPc    = entryQueue(commitPtr(1).value).startPc
+  private val c0Chainable = commit && (c0Entry.numSegs <= 1.U) && c0Entry.taken &&
+    !c0Attr.isCall && !c0Attr.isReturn && !c0Attr.isIndirect && !perfQueue(commitPtr(0).value).mispredict
+
+  io.toBpu.macroTrain.valid       := false.B
+  io.toBpu.macroTrain.numSegs     := 2.U
+  io.toBpu.macroTrain.seg0Pc      := mcSeg0Pc
+  io.toBpu.macroTrain.seg0EndPos  := mcSeg0EndPos
+  io.toBpu.macroTrain.seg1Pc      := mcSeg1Pc
+  io.toBpu.macroTrain.seg1EndPos  := mcSeg1EndPos
+  io.toBpu.macroTrain.seg2Pc      := c0Entry.startPc
+  io.toBpu.macroTrain.seg2EndPos  := c0Entry.endPosition
+  io.toBpu.macroTrain.finalTarget := c0NextPc
+
+  when(commit) {
+    when(c0Chainable && c0HasNext) {
+      when(mcLen === 0.U) {
+        when(c0Off < 16.U) {
+          mcLen        := 1.U
+          mcSeg0Pc     := c0Entry.startPc
+          mcSeg0EndPos := c0Entry.endPosition
+        }
+      }.elsewhen(mcLen === 1.U) {
+        when(c0Off < 8.U) {
+          mcLen        := 2.U
+          mcSeg1Pc     := c0Entry.startPc
+          mcSeg1EndPos := c0Entry.endPosition
+        }.elsewhen(c0Off < 16.U) {
+          io.toBpu.macroTrain.valid       := true.B
+          io.toBpu.macroTrain.numSegs     := 2.U
+          io.toBpu.macroTrain.seg1Pc      := c0Entry.startPc
+          io.toBpu.macroTrain.seg1EndPos  := c0Entry.endPosition
+          io.toBpu.macroTrain.finalTarget := c0NextPc
+          mcLen                           := 0.U
+        }.otherwise {
+          mcLen := 0.U
+        }
+      }.otherwise { // mcLen === 2.U
+        when(c0Off < 8.U) {
+          io.toBpu.macroTrain.valid       := true.B
+          io.toBpu.macroTrain.numSegs     := 3.U
+          io.toBpu.macroTrain.seg2Pc      := c0Entry.startPc
+          io.toBpu.macroTrain.seg2EndPos  := c0Entry.endPosition
+          io.toBpu.macroTrain.finalTarget := c0NextPc
+          mcLen                           := 0.U
+        }.otherwise {
+          io.toBpu.macroTrain.valid       := true.B
+          io.toBpu.macroTrain.numSegs     := 2.U
+          io.toBpu.macroTrain.finalTarget := c0Entry.startPc
+          when(c0Off < 16.U) {
+            mcLen        := 1.U
+            mcSeg0Pc     := c0Entry.startPc
+            mcSeg0EndPos := c0Entry.endPosition
+          }.otherwise {
+            mcLen := 0.U
+          }
+        }
+      }
+    }.otherwise {
+      when(mcLen === 2.U) {
+        io.toBpu.macroTrain.valid       := true.B
+        io.toBpu.macroTrain.numSegs     := 2.U
+        io.toBpu.macroTrain.finalTarget := c0Entry.startPc
+      }
+      mcLen := 0.U
+    }
+  }
 
   // Mode C DirectSynapse + LeanFork Topology Learning:
   // Priority 1: ResolveQueue branch train; Priority 2: Architectural commitPtr(0)->commitPtr(1) transition

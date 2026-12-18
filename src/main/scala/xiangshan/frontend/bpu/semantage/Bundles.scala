@@ -180,3 +180,46 @@ class SemantageFtqSlotTraj(implicit p: Parameters) extends BpuBundle with HasSem
   val s3Confirmed:       Bool = Bool()
   val partialRolledBack: Bool = Bool()
 }
+
+/**
+ * Phase 4 (Scheme A): 3-Taken Macro-Block BTB payload, S1 prediction, commit-stream training, and mispred eviction.
+ */
+class SemantageMacroEntry(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
+  val numSegs:     UInt      = UInt(2.W) // 2 or 3
+  val seg0EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg1Pc:      GuardedPc = GuardedPc()
+  val seg1EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg2Pc:      GuardedPc = GuardedPc()
+  val seg2EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val finalTarget: GuardedPc = GuardedPc()
+  val macroHash:   UInt      = UInt(8.W)
+}
+
+class SemantageMacroPred(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
+  val valid:       Bool      = Bool()
+  val numSegs:     UInt      = UInt(2.W) // 2 or 3
+  val seg0EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg1Pc:      GuardedPc = GuardedPc()
+  val seg1EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg2Pc:      GuardedPc = GuardedPc()
+  val seg2EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val finalTarget: GuardedPc = GuardedPc()
+  val macroHash:   UInt      = UInt(8.W)
+}
+
+class SemantageMacroTrain(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
+  val valid:       Bool      = Bool()
+  val seg0Pc:      GuardedPc = GuardedPc()
+  val seg0EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg1Pc:      GuardedPc = GuardedPc()
+  val seg1EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg2Pc:      GuardedPc = GuardedPc()
+  val seg2EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val finalTarget: GuardedPc = GuardedPc()
+  val numSegs:     UInt      = UInt(2.W) // 2 or 3
+}
+
+class SemantageMacroMispred(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
+  val valid:  Bool      = Bool()
+  val seg0Pc: GuardedPc = GuardedPc()
+}

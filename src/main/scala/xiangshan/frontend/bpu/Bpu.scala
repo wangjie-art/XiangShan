@@ -29,6 +29,7 @@ import utils.DuplicateInit
 import xiangshan.frontend.BpuToFtqIO
 import xiangshan.frontend.FrontendTopDownBundle
 import xiangshan.frontend.FtqToBpuIO
+import xiangshan.frontend.GuardedPc
 import xiangshan.frontend.GuardedPcInit
 import xiangshan.frontend.PrunedAddr
 import xiangshan.frontend.bpu.abtb.AheadBtb
@@ -45,6 +46,7 @@ import xiangshan.frontend.bpu.semantage.HasSemantageParameters
 import xiangshan.frontend.bpu.semantage.IfuToBpuSpeIO
 import xiangshan.frontend.bpu.semantage.SemantageAsbCtrl
 import xiangshan.frontend.bpu.semantage.SemantageLoop
+import xiangshan.frontend.bpu.semantage.SemantageMacroBtb
 import xiangshan.frontend.bpu.semantage.SemantageS1MiniTage
 import xiangshan.frontend.bpu.semantage.SemantageSpe
 import xiangshan.frontend.bpu.tage.Tage
@@ -80,6 +82,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private val semantageLoop = Module(new SemantageLoop)
   private val s1MiniTage    = Module(new SemantageS1MiniTage)
   private val asbCtrl       = Module(new SemantageAsbCtrl)
+  private val macroBtb      = Module(new SemantageMacroBtb)
 
   private def predictors: Seq[BasePredictor] = Seq(
     fallThrough,
@@ -140,9 +143,10 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private val s2_override = WireDefault(false.B)
   private val s3_override = WireDefault(false.B)
 
-  private val s1_prediction = Wire(new Prediction)
-  private val s2_prediction = Wire(new Prediction)
-  private val s3_prediction = Wire(new Prediction)
+  private val s1_prediction      = Wire(new Prediction)
+  private val s2_prediction      = Wire(new Prediction)
+  private val s3_prediction      = Wire(new Prediction)
+  private val s1_nextFetchTarget = Wire(GuardedPc())
 
   private val debug_bpId = RegInit(0.U(XLEN.W))
 
@@ -202,7 +206,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
     io.redirect        := redirect.valid
     io.bpuS2Override   := s2_override
     io.bpuS3Override   := s3_override
-    io.newStartPc      := s1_prediction.target
+    io.newStartPc      := s1_nextFetchTarget
     io.overrideStartPc := Mux(s3_override, s3_prediction.target, s2_prediction.target)
   }
 
@@ -286,6 +290,12 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   semantageLoop.io.s2_flush      := s2_flush
   semantageLoop.io.train         := train
 
+  macroBtb.io.enable    := EnableSemantageMacroBtb.B && (ctrl.ubtbEnable || ctrl.abtbEnable)
+  macroBtb.io.stageCtrl := stageCtrl
+  macroBtb.io.startPc   := s0_startPc.get
+  macroBtb.io.train     := io.fromFtq.macroTrain
+  macroBtb.io.mispred   := io.fromFtq.macroMispred
+
   sc.io.mbtbResult          := mbtb.io.result
   sc.io.providerTakenCtrs   := tage.io.toSc.providerTakenCtrVec
   sc.io.foldedPathHist      := phr.io.s0_foldedPhr
@@ -306,7 +316,8 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   when(
     predictors.map(_.io.sramResetDone).reduce(_ && _) &&
       semantageSpe.io.sramResetDone &&
-      s1MiniTage.io.sramResetDone
+      s1MiniTage.io.sramResetDone &&
+      macroBtb.io.sramResetDone
   ) {
     sramResetDone := true.B
   }
@@ -406,6 +417,14 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
     Mux(s1_abtbResult.taken, s1_abtbResult, fallThrough.io.prediction),
     Mux(s1_ubtbPrediction.taken, s1_ubtbPrediction, fallThrough.io.prediction)
   )
+
+  // Phase 4 (Scheme A): 3-Taken Macro-Block S1 overlay (1 Macro-Block/cycle, zero S0->S1 bubble)
+  private val s1_macro = macroBtb.io.s1_pred
+  private val s1_macroActive = s1_macro.valid && s1_prediction.taken &&
+    !s1_prediction.attribute.isReturn && !s1_prediction.attribute.isCall &&
+    (s1_prediction.cfiPosition === s1_macro.seg0EndPos) &&
+    (s1_prediction.target.unGuard === s1_macro.seg1Pc.unGuard)
+  s1_nextFetchTarget := Mux(s1_macroActive, s1_macro.finalTarget, s1_prediction.target)
 
   private val s1_taken = s1_prediction.taken
   private val useAbtb  = s1_abtbValid && s1_abtbResult.taken
@@ -670,7 +689,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   asbCtrl.io.s1_valid       := s1_valid
   asbCtrl.io.s1_pc          := s1_startPc.get.unGuard
   asbCtrl.io.s1_ghr         := s1MiniTage.io.s1_ghr
-  asbCtrl.io.s1_nextPc      := s1_prediction.target.unGuard
+  asbCtrl.io.s1_nextPc      := s1_nextFetchTarget.unGuard
   asbCtrl.io.s1_nextGhr     := s1MiniTage.io.s1_nextGhr
   asbCtrl.io.s1_mtageHit    := s1MiniTage.io.s1_mtageHit
 
@@ -755,6 +774,17 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
     io.toFtq.prediction.bits.callSlotMask := s2_callPosMask
   }.otherwise {
     io.toFtq.prediction.bits.fromStage(s1_startPc.get, s1_prediction)
+    when(s1_macroActive) {
+      io.toFtq.prediction.bits.target     := s1_macro.finalTarget
+      io.toFtq.prediction.bits.numSegs    := s1_macro.numSegs
+      io.toFtq.prediction.bits.seg1Pc     := s1_macro.seg1Pc
+      io.toFtq.prediction.bits.seg2Pc     := s1_macro.seg2Pc
+      io.toFtq.prediction.bits.seg1EndPos := s1_macro.seg1EndPos
+      io.toFtq.prediction.bits.seg2EndPos := s1_macro.seg2EndPos
+      io.toFtq.prediction.bits.seg1Taken  := true.B
+      io.toFtq.prediction.bits.seg2Taken  := true.B
+      io.toFtq.prediction.bits.macroHash  := s1_macro.macroHash
+    }
   }
   io.toFtq.prediction.bits.s2Override := s2_override
   io.toFtq.prediction.bits.s3Override := s3_override
@@ -774,7 +804,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
       redirect.valid -> redirect.bits.target,
       s3_override    -> s3_prediction.target,
       s2_override    -> s2_prediction.target,
-      s1_valid       -> s1_prediction.target
+      s1_valid       -> s1_nextFetchTarget
     )
   )
 

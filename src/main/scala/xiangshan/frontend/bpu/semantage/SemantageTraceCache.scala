@@ -32,6 +32,8 @@ class SemantageTraceCache(implicit p: Parameters)
     val endOffset:   UInt = UInt(CfiPositionWidth.W)
     val taken:       Bool = Bool()
     val fsIsOff:     Bool = Bool()
+    val numSegs:     UInt = UInt(2.W) // Phase 4: 1=single block, 2=2-Taken macro, 3=3-Taken macro
+    val macroHash:   UInt = UInt(8.W) // Phase 4: hash of (seg1Pc, seg2Pc, numSegs)
     val uopCntM1:    UInt = UInt(5.W) // 0..31 -> 1..32 uops
     val hasBr:       Bool = Bool()
     val epoch:       UInt = UInt(TcEpochWidth.W)
@@ -45,12 +47,13 @@ class SemantageTraceCache(implicit p: Parameters)
     val summary: UInt = UInt(TcSpeSumWidth.W) // 66 bits: {sltRdMask[31:0], loadRdMask[31:0], callValid, retValid}
   }
 
-  // Phase 2: Compact Pre-Decoded Metadata Bank (512 x {isRvcMask[31:0], endOffsets[32x5b], brAttrs[32x4b]} = 20 KiB)
-  // Enables true front-of-ICache TC-512 Fast Path directly into IBuffer & SPE without InstrBoundary/PreDecode/RvcExpander.
+  // Phase 2/4: Compact Pre-Decoded Metadata Bank (isRvcMask + predTakenMask + endOffsets + brAttrs)
+  // Enables true front-of-ICache TC Fast Path directly into IBuffer & SPE without InstrBoundary/PreDecode/RvcExpander.
   private class TcMetaBankEntry extends Bundle {
-    val isRvcMask:  UInt                 = UInt(TcMaxUops.W)
-    val endOffsets: Vec[UInt]            = Vec(TcMaxUops, UInt(CfiPositionWidth.W))
-    val brAttrs:    Vec[BranchAttribute] = Vec(TcMaxUops, new BranchAttribute)
+    val isRvcMask:     UInt                 = UInt(TcMaxUops.W)
+    val predTakenMask: UInt                 = UInt(TcMaxUops.W)
+    val endOffsets:    Vec[UInt]            = Vec(TcMaxUops, UInt(CfiPositionWidth.W))
+    val brAttrs:       Vec[BranchAttribute] = Vec(TcMaxUops, new BranchAttribute)
   }
 
   class SemantageTraceCacheIO extends Bundle {
@@ -66,6 +69,8 @@ class SemantageTraceCache(implicit p: Parameters)
     val s0_endOffset: UInt = Input(UInt(CfiPositionWidth.W))
     val s0_taken:     Bool = Input(Bool())
     val s0_fsIsOff:   Bool = Input(Bool())
+    val s0_numSegs:   UInt = Input(UInt(2.W))
+    val s0_macroHash: UInt = Input(UInt(8.W))
 
     // S1 & S2 Stall/Flush synchronization with IFU pipeline
     val s1_fire:       Bool = Input(Bool())
@@ -96,25 +101,30 @@ class SemantageTraceCache(implicit p: Parameters)
     val s2_bankBActive: Bool                  = Output(Bool())
     val s2_uopCntM1:    UInt                  = Output(UInt(5.W))
     val s2_uops:        Vec[UInt]             = Output(Vec(TcMaxUops, UInt(32.W)))
-    val s2_isRvcMask:   UInt                  = Output(UInt(TcMaxUops.W))
-    val s2_endOffsets:  Vec[UInt]             = Output(Vec(TcMaxUops, UInt(CfiPositionWidth.W)))
-    val s2_brAttrs:     Vec[BranchAttribute]  = Output(Vec(TcMaxUops, new BranchAttribute))
-    val s2_speSummary:  SemantageTcSpeSummary = Output(new SemantageTcSpeSummary)
-    val s1_grantPf:     Bool                  = Output(Bool())
+    val s2_isRvcMask:     UInt                  = Output(UInt(TcMaxUops.W))
+    val s2_predTakenMask: UInt                  = Output(UInt(TcMaxUops.W))
+    val s2_endOffsets:    Vec[UInt]             = Output(Vec(TcMaxUops, UInt(CfiPositionWidth.W)))
+    val s2_brAttrs:       Vec[BranchAttribute]  = Output(Vec(TcMaxUops, new BranchAttribute))
+    val s2_speSummary:    SemantageTcSpeSummary = Output(new SemantageTcSpeSummary)
+    val s1_grantPf:       Bool                  = Output(Bool())
 
-    // TFB (Trace Fill Buffer) Commit from IFU S2 Clean Cold-Decoded Block
-    val fillValid:      Bool                 = Input(Bool())
-    val fillStartPc:    Pc                   = Input(Pc())
-    val fillEndOffset:  UInt                 = Input(UInt(CfiPositionWidth.W))
-    val fillTaken:      Bool                 = Input(Bool())
-    val fillFsIsOff:    Bool                 = Input(Bool())
-    val fillUopCnt:     UInt                 = Input(UInt(6.W)) // 1..32
-    val fillHasBranch:  Bool                 = Input(Bool())
-    val fillUops:       Vec[UInt]            = Input(Vec(TcMaxUops, UInt(32.W)))
-    val fillIsRvcMask:  UInt                 = Input(UInt(TcMaxUops.W))
-    val fillEndOffsets: Vec[UInt]            = Input(Vec(TcMaxUops, UInt(CfiPositionWidth.W)))
-    val fillBrAttrs:    Vec[BranchAttribute] = Input(Vec(TcMaxUops, new BranchAttribute))
-    val fillSpeSummary: UInt                 = Input(UInt(TcSpeSumWidth.W))
+    // TFB / MTFB Commit from IFU S2 Clean Cold-Decoded Block or 2/3-Taken Macro-Block
+    val fillValid:         Bool                 = Input(Bool())
+    val fillIsMacro:       Bool                 = Input(Bool())
+    val fillNumSegs:       UInt                 = Input(UInt(2.W))
+    val fillMacroHash:     UInt                 = Input(UInt(8.W))
+    val fillStartPc:       Pc                   = Input(Pc())
+    val fillEndOffset:     UInt                 = Input(UInt(CfiPositionWidth.W))
+    val fillTaken:         Bool                 = Input(Bool())
+    val fillFsIsOff:       Bool                 = Input(Bool())
+    val fillUopCnt:        UInt                 = Input(UInt(6.W)) // 1..32
+    val fillHasBranch:     Bool                 = Input(Bool())
+    val fillUops:          Vec[UInt]            = Input(Vec(TcMaxUops, UInt(32.W)))
+    val fillIsRvcMask:     UInt                 = Input(UInt(TcMaxUops.W))
+    val fillPredTakenMask: UInt                 = Input(UInt(TcMaxUops.W))
+    val fillEndOffsets:    Vec[UInt]            = Input(Vec(TcMaxUops, UInt(CfiPositionWidth.W)))
+    val fillBrAttrs:       Vec[BranchAttribute] = Input(Vec(TcMaxUops, new BranchAttribute))
+    val fillSpeSummary:    UInt                 = Input(UInt(TcSpeSumWidth.W))
   }
 
   val io: SemantageTraceCacheIO = IO(new SemantageTraceCacheIO)
@@ -233,14 +243,19 @@ class SemantageTraceCache(implicit p: Parameters)
 
   tagSram.io.r.apply(s0_doRead, s0_set)
 
+  private val effFillNumSegs   = Mux(io.fillIsMacro, io.fillNumSegs, 1.U(2.W))
+  private val effFillMacroHash = Mux(io.fillIsMacro, io.fillMacroHash, 0.U(8.W))
+
   // Snoop concurrent S2 TFB commit against S0/S1 in-flight lookups so tight loops or stalls
-  // can never allocate a duplicate way for the same (fullTag, endOffset, taken, fsIsOff) key.
+  // can never allocate a duplicate way for the same key.
   private val s0_sameAsFill = fillDoWrite &&
     (s0_set === fillSet) &&
     (s0_fullTag === fillFullTag) &&
     (io.s0_endOffset === io.fillEndOffset) &&
     (io.s0_taken === io.fillTaken) &&
-    (io.s0_fsIsOff === io.fillFsIsOff)
+    (io.s0_fsIsOff === io.fillFsIsOff) &&
+    (io.s0_numSegs === effFillNumSegs) &&
+    (io.s0_macroHash === effFillMacroHash)
 
   private val s1_validQ     = RegInit(false.B)
   private val s1_dupFilledQ = RegInit(false.B)
@@ -250,6 +265,8 @@ class SemantageTraceCache(implicit p: Parameters)
   private val s1_endOffsetQ = RegEnable(io.s0_endOffset, s0_doRead)
   private val s1_takenQ     = RegEnable(io.s0_taken, s0_doRead)
   private val s1_fsIsOffQ   = RegEnable(io.s0_fsIsOff, s0_doRead)
+  private val s1_numSegsQ   = RegEnable(io.s0_numSegs, s0_doRead)
+  private val s1_macroHashQ = RegEnable(io.s0_macroHash, s0_doRead)
   private val s1_startEpoch = RegEnable(flushEpoch, s0_doRead)
 
   private val s1_sameAsFill = s1_validQ && fillDoWrite &&
@@ -257,7 +274,9 @@ class SemantageTraceCache(implicit p: Parameters)
     (s1_fullTagQ === fillFullTag) &&
     (s1_endOffsetQ === io.fillEndOffset) &&
     (s1_takenQ === io.fillTaken) &&
-    (s1_fsIsOffQ === io.fillFsIsOff)
+    (s1_fsIsOffQ === io.fillFsIsOff) &&
+    (s1_numSegsQ === effFillNumSegs) &&
+    (s1_macroHashQ === effFillMacroHash)
 
   when(io.coherencyFlush || io.s1_flush) {
     s1_validQ     := false.B
@@ -278,7 +297,7 @@ class SemantageTraceCache(implicit p: Parameters)
   }
 
   /* --------------------------------------------------------------------------------------------------------------
-     2. Stage 1: 4-Way Tag + Boundary + Epoch Compare & Power-Gated Data Bank A/B + SPE Sideband Read
+     2. Stage 1: 4-Way Tag + Boundary + Macro + Epoch Compare & Power-Gated Data Bank A/B + SPE Sideband Read
      -------------------------------------------------------------------------------------------------------------- */
   private val s1_tags     = tagSram.io.r.resp.data
   private val s1_validVec = validFF(s1_setQ)
@@ -290,7 +309,9 @@ class SemantageTraceCache(implicit p: Parameters)
     (s1_tags(w).fullTag === s1_fullTagQ) &&
     (s1_tags(w).endOffset === s1_endOffsetQ) &&
     (s1_tags(w).taken === s1_takenQ) &&
-    (s1_tags(w).fsIsOff === s1_fsIsOffQ)
+    (s1_tags(w).fsIsOff === s1_fsIsOffQ) &&
+    (s1_tags(w).numSegs === s1_numSegsQ) &&
+    (s1_tags(w).macroHash === s1_macroHashQ)
   })
 
   private val s1_anyHit    = s1_wayHits.asUInt.orR
@@ -399,13 +420,14 @@ class SemantageTraceCache(implicit p: Parameters)
   private val s2_metaOut = metaBank.io.r.resp.data(0)
   private val s2_speBits = speSideband.io.r.resp.data(0).summary
 
-  io.s2_respValid   := io.enable && s2_validQ
-  io.s2_hit         := s2_hitOut
-  io.s2_bankBActive := s2_hitOut && s2_bankBEnQ
-  io.s2_uopCntM1    := s2_uopCntM1Q
-  io.s2_isRvcMask   := Mux(s2_hitOut, s2_metaOut.isRvcMask, 0.U)
-  io.s2_endOffsets  := Mux(s2_hitOut, s2_metaOut.endOffsets, 0.U.asTypeOf(Vec(TcMaxUops, UInt(CfiPositionWidth.W))))
-  io.s2_brAttrs     := Mux(s2_hitOut, s2_metaOut.brAttrs, 0.U.asTypeOf(Vec(TcMaxUops, new BranchAttribute)))
+  io.s2_respValid     := io.enable && s2_validQ
+  io.s2_hit           := s2_hitOut
+  io.s2_bankBActive   := s2_hitOut && s2_bankBEnQ
+  io.s2_uopCntM1      := s2_uopCntM1Q
+  io.s2_isRvcMask     := Mux(s2_hitOut, s2_metaOut.isRvcMask, 0.U)
+  io.s2_predTakenMask := Mux(s2_hitOut, s2_metaOut.predTakenMask, 0.U)
+  io.s2_endOffsets    := Mux(s2_hitOut, s2_metaOut.endOffsets, 0.U.asTypeOf(Vec(TcMaxUops, UInt(CfiPositionWidth.W))))
+  io.s2_brAttrs       := Mux(s2_hitOut, s2_metaOut.brAttrs, 0.U.asTypeOf(Vec(TcMaxUops, new BranchAttribute)))
 
   for (k <- 0 until TcBankUops) {
     io.s2_uops(k)              := Mux(s2_hitOut, s2_bankA(k), 0.U)
@@ -420,9 +442,21 @@ class SemantageTraceCache(implicit p: Parameters)
   io.s2_speSummary.retValid   := s2_hitOut && s2_speBits(0)
 
   /* --------------------------------------------------------------------------------------------------------------
-     4. TFB Commit & 1-Cycle FENCE.I / SFENCE.VMA Coherency Flush
+     4. TFB / MTFB Commit & 1-Cycle FENCE.I / SFENCE.VMA Coherency Flush
      -------------------------------------------------------------------------------------------------------------- */
-  // Require verified S0->S1->S2 lookup key match and no concurrent in-flight duplicate fill
+  // 1-entry dup-snoop register for Macro-Block MTFB commits (commits after seg0 has left S2)
+  private val lastMacroFillValid   = RegInit(false.B)
+  private val lastMacroFillTag     = RegInit(0.U((VAddrBits - 1).W))
+  private val lastMacroFillNumSegs = RegInit(0.U(2.W))
+  private val lastMacroFillHash    = RegInit(0.U(8.W))
+  private val lastMacroFillEpoch   = RegInit(0.U(TcEpochWidth.W))
+  private val macroDupHit = lastMacroFillValid &&
+    (lastMacroFillEpoch === flushEpoch) &&
+    (lastMacroFillTag === fillFullTag) &&
+    (lastMacroFillNumSegs === io.fillNumSegs) &&
+    (lastMacroFillHash === io.fillMacroHash)
+
+  // Require verified S0->S1->S2 lookup key match for normal fills, or MTFB commit for 2/3-Taken Macro-Blocks
   private val fillKeyMatch = s2_validQ &&
     (calcFullTag(s2_startPcQ) === fillFullTag) &&
     (s2_endOffsetQ === io.fillEndOffset) &&
@@ -432,10 +466,13 @@ class SemantageTraceCache(implicit p: Parameters)
   // Anti-pollution: require >= 2 uops or at least one branch in the trace, and valid count within 1..32
   private val fillCountOk  = (io.fillUopCnt >= 1.U) && (io.fillUopCnt <= TcMaxUops.U)
   private val fillAntiPoll = (io.fillUopCnt >= 2.U) || io.fillHasBranch
-  fillDoWrite := io.enable && sramReady && io.fillValid && fillKeyMatch && !s2_hitOut && !s2_dupFilledQ &&
-    fillEpochOk && fillCountOk && fillAntiPoll
-  private val fillDupSkip  = io.enable && sramReady && io.fillValid && fillKeyMatch && !s2_hitOut && s2_dupFilledQ && fillEpochOk
-  private val fillSquashed = io.enable && io.fillValid && !s2_hitOut && !fillEpochOk
+  private val normalFillOk = !io.fillIsMacro && fillKeyMatch && !s2_hitOut && !s2_dupFilledQ && fillEpochOk
+  private val macroFillOk  = io.fillIsMacro && !io.coherencyFlush && !macroDupHit && (io.fillNumSegs >= 2.U)
+  fillDoWrite := io.enable && sramReady && io.fillValid && (normalFillOk || macroFillOk) &&
+    fillCountOk && fillAntiPoll
+  private val fillDupSkip = io.enable && sramReady && io.fillValid &&
+    ((!io.fillIsMacro && fillKeyMatch && !s2_hitOut && s2_dupFilledQ && fillEpochOk) || (io.fillIsMacro && macroDupHit))
+  private val fillSquashed = io.enable && io.fillValid && !io.fillIsMacro && !s2_hitOut && !fillEpochOk
 
   private val s1SameSetHit     = s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush && (fillSet === s1_setQ)
   private val effPlruForVictim = Mux(s1SameSetHit, plruUpdate(plruFF(fillSet), s1_hitWay), plruFF(fillSet))
@@ -448,6 +485,8 @@ class SemantageTraceCache(implicit p: Parameters)
   fillTagEntry.endOffset := io.fillEndOffset
   fillTagEntry.taken     := io.fillTaken
   fillTagEntry.fsIsOff   := io.fillFsIsOff
+  fillTagEntry.numSegs   := effFillNumSegs
+  fillTagEntry.macroHash := effFillMacroHash
   fillTagEntry.uopCntM1  := fillCntM1
   fillTagEntry.hasBr     := io.fillHasBranch
   fillTagEntry.epoch     := flushEpoch
@@ -463,9 +502,10 @@ class SemantageTraceCache(implicit p: Parameters)
   fillSpeEntry.summary := io.fillSpeSummary
 
   private val fillMetaEntry = Wire(new TcMetaBankEntry)
-  fillMetaEntry.isRvcMask  := io.fillIsRvcMask
-  fillMetaEntry.endOffsets := io.fillEndOffsets
-  fillMetaEntry.brAttrs    := io.fillBrAttrs
+  fillMetaEntry.isRvcMask     := io.fillIsRvcMask
+  fillMetaEntry.predTakenMask := io.fillPredTakenMask
+  fillMetaEntry.endOffsets    := io.fillEndOffsets
+  fillMetaEntry.brAttrs       := io.fillBrAttrs
 
   tagSram.io.w.apply(fillDoWrite, fillTagEntry, fillSet, UIntToOH(fillVictimWay, TcWays))
   dataBankA.io.w.apply(fillDoWrite, fillBankAEntry, fillLineAddr, 1.U(1.W))
@@ -475,7 +515,8 @@ class SemantageTraceCache(implicit p: Parameters)
 
   when(io.coherencyFlush) {
     validFF.foreach(_ := 0.U)
-    flushEpoch := flushEpoch + 1.U
+    flushEpoch         := flushEpoch + 1.U
+    lastMacroFillValid := false.B
   }.otherwise {
     when(!io.fastMode && s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush) {
       plruFF(s1_setQ) := plruUpdate(plruFF(s1_setQ), s1_hitWay)
@@ -485,6 +526,13 @@ class SemantageTraceCache(implicit p: Parameters)
     when(fillDoWrite) {
       validFF(fillSet) := validFF(fillSet) | UIntToOH(fillVictimWay, TcWays)
       plruFF(fillSet)  := plruUpdate(effPlruForVictim, fillVictimWay)
+      when(io.fillIsMacro) {
+        lastMacroFillValid   := true.B
+        lastMacroFillTag     := fillFullTag
+        lastMacroFillNumSegs := io.fillNumSegs
+        lastMacroFillHash    := io.fillMacroHash
+        lastMacroFillEpoch   := flushEpoch
+      }
     }
   }
 

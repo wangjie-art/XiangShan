@@ -33,7 +33,7 @@ import xiangshan.backend.fu.wrapper.CSRToDecode
 import xiangshan.backend.rename.{RatReadPort, Rename, RenameTableWrapper, SnapshotGenerator}
 import xiangshan.backend.rob.{Rob, RobPtr}
 import xiangshan.backend.rob.Rob.{RobCSRIO, RobCoreTopDownIO, RobDebugRollingIO, RobLsqIO}
-import xiangshan.frontend.ftq.{FtqPtr, FtqRead, HasFtqParameters}
+import xiangshan.frontend.ftq.{FtqPcMemEntry, FtqPtr, FtqRead, HasFtqParameters}
 import xiangshan.frontend.GuardedPc
 import xiangshan.mem.{LqPtr, LsqEnqCtrl, LsqEnqIO, SqPtr, ToLsqEnqCtrl}
 import xiangshan.backend.issue.{FpScheduler, IntScheduler, VecScheduler}
@@ -118,7 +118,7 @@ class CtrlBlockImp(
   val redirectGen = Module(new RedirectGenerator)
   val lsqEnqCtrl = Module(new LsqEnqCtrl)
   private def hasRen: Boolean = true
-  private val pcMem = Module(new SyncDataModuleTemplate(GuardedPc(), FtqSize, numPcMemRead, 1, "BackendPC", hasRen = hasRen))
+  private val pcMem = Module(new SyncDataModuleTemplate(new FtqPcMemEntry, FtqSize, numPcMemRead, 1, "BackendPC", hasRen = hasRen))
   private val rob = wrapper.rob.module
   private val memCtrl = Module(new MemCtrl(params))
 
@@ -140,7 +140,7 @@ class CtrlBlockImp(
     // exception-related datapath needs guard bit, apply signExt to offset
     robFlushPCOffset := SignExt(s0_robFlushRedirect.bits.getPcOffset(), GuardedVAddrBits)
   }
-  private val s1_robFlushPc = pcMem.io.rdata(pcMemRdIndexes("robFlush").head).toUInt + robFlushPCOffset
+  private val s1_robFlushPc = pcMem.io.rdata(pcMemRdIndexes("robFlush").head).adjustedBasePc(s1_robFlushRedirect.bits.ftqOffset) + robFlushPCOffset
   private val s1_robFlushPcAdjusted = s1_robFlushPc + s1_robFlushPcInfo.formerLen
   private val s3_redirectGen = redirectGen.io.stage2Redirect
   private val s1_s3_redirect = Mux(s1_robFlushRedirect.valid, s1_robFlushRedirect, s3_redirectGen)
@@ -240,26 +240,30 @@ class CtrlBlockImp(
   val mdpTrainValid = io.fromMem.mdpTrain.valid
   for ((pcMemIdx, i) <- pcMemRdIndexes("memPredLoad").zipWithIndex) {
     println(s"[CtrlBlock] pcMem read port for \"memPredLoad\" index $i: $pcMemIdx")
-    val ren   = mdpTrainValid
-    val raddr = io.fromMem.mdpTrain.bits.ftqIdx.value
+    val ren    = mdpTrainValid
+    val raddr  = io.fromMem.mdpTrain.bits.ftqIdx.value
     val offset = RegEnable(io.fromMem.mdpTrain.bits.getPcOffset(), mdpTrainValid)
+    val ftqOff = RegEnable(io.fromMem.mdpTrain.bits.ftqOffset, mdpTrainValid)
     pcMem.io.ren.get(pcMemIdx) := ren
     pcMem.io.raddr(pcMemIdx) := raddr
     // pcMem.rdata includes a guard bit used only by exception-related path, do .unGuard explicitly
-    memCtrl.io.memPredUpdate.ldpc := XORFold((pcMem.io.rdata(pcMemIdx).unGuard.toUInt + offset)(VAddrBits - 1, 1), MemPredPCWidth)
+    val ldBasePc = pcMem.io.rdata(pcMemIdx).adjustedBasePcUnGuard(ftqOff)
+    memCtrl.io.memPredUpdate.ldpc := XORFold((ldBasePc + offset)(VAddrBits - 1, 1), MemPredPCWidth)
 
     // update wait table, will be remove in the future
-    memCtrl.io.memPredUpdate.waddr := XORFold((pcMem.io.rdata(pcMemIdx).unGuard.toUInt + offset)(VAddrBits - 1, 1), MemPredPCWidth)
+    memCtrl.io.memPredUpdate.waddr := XORFold((ldBasePc + offset)(VAddrBits - 1, 1), MemPredPCWidth)
     memCtrl.io.memPredUpdate.wdata := true.B
   }
   for ((pcMemIdx, i) <- pcMemRdIndexes("memPredStore").zipWithIndex) {
     println(s"[CtrlBlock] pcMem read port for \"memPredStore\" index $i: $pcMemIdx")
-    val ren   = mdpTrainValid
-    val raddr = io.fromMem.mdpTrain.bits.stFtqIdx.value
-    val offset = RegEnable(io.fromMem.mdpTrain.bits.getStPcOffset(), mdpTrainValid)
+    val ren      = mdpTrainValid
+    val raddr    = io.fromMem.mdpTrain.bits.stFtqIdx.value
+    val offset   = RegEnable(io.fromMem.mdpTrain.bits.getStPcOffset(), mdpTrainValid)
+    val stFtqOff = RegEnable(io.fromMem.mdpTrain.bits.stFtqOffset, mdpTrainValid)
     pcMem.io.ren.get(pcMemIdx) := ren
     pcMem.io.raddr(pcMemIdx) := raddr
-    memCtrl.io.memPredUpdate.stpc := XORFold((pcMem.io.rdata(pcMemIdx).unGuard.toUInt + offset)(VAddrBits - 1, 1), MemPredPCWidth)
+    val stBasePc = pcMem.io.rdata(pcMemIdx).adjustedBasePcUnGuard(stFtqOff)
+    memCtrl.io.memPredUpdate.stpc := XORFold((stBasePc + offset)(VAddrBits - 1, 1), MemPredPCWidth)
   }
   memCtrl.io.memPredUpdate.valid := RegNext(mdpTrainValid) // pc is ready, 1 cycle later
 
@@ -283,10 +287,11 @@ class CtrlBlockImp(
     val ren = io.toDataPath.pcToDataPathIO.fromDataPathValid(i)
     val raddr = io.toDataPath.pcToDataPathIO.fromDataPathFtqPtr(i).value
     val roffset = io.toDataPath.pcToDataPathIO.fromDataPathFtqOffset(i)
+    val roffsetReg = RegEnable(roffset, ren)
     pcMem.io.ren.get(pcMemIdx) := ren
     pcMem.io.raddr(pcMemIdx) := raddr
     // pcMem.rdata includes a guard bit used only by exception-related path, do .unGuard explicitly
-    io.toDataPath.pcToDataPathIO.toDataPathPC(i) := pcMem.io.rdata(pcMemIdx).unGuard.toUInt
+    io.toDataPath.pcToDataPathIO.toDataPathPC(i) := pcMem.io.rdata(pcMemIdx).adjustedBasePcUnGuard(roffsetReg)
   }
 
   private val pcReadExuParams = params.allExuParams.filter(_.needPc)
@@ -303,9 +308,14 @@ class CtrlBlockImp(
     println(s"[CtrlBlock] pcMem read port for \"bjuTarget\" index $i: $pcMemIdx. EXU index: $pcPortIdx")
     val ren = io.toDataPath.pcToDataPathIO.fromDataPathValid(pcPortIdx)
     val raddr = io.toDataPath.pcToDataPathIO.fromDataPathFtqPtr(pcPortIdx).value + 1.U
+    val curPcMemIdx = pcMemRdIndexes("aluBjuPc")(pcPortIdx)
+    val curOffReg = RegEnable(io.toDataPath.pcToDataPathIO.fromDataPathFtqOffset(pcPortIdx), ren)
     pcMem.io.ren.get(pcMemIdx) := ren
     pcMem.io.raddr(pcMemIdx) := raddr
-    io.toDataPath.pcToDataPathIO.toDataPathTargetPC(i) := pcMem.io.rdata(pcMemIdx).unGuard.toUInt
+    io.toDataPath.pcToDataPathIO.toDataPathTargetPC(i) := pcMem.io.rdata(curPcMemIdx).predTargetForSeg(
+      curOffReg,
+      pcMem.io.rdata(pcMemIdx).seg0Pc.unGuard.toUInt
+    )
   }
 
   val baseIdx = params.aluBjuPcPortNum
@@ -315,26 +325,29 @@ class CtrlBlockImp(
     val ren = io.toDataPath.pcToDataPathIO.fromDataPathValid(baseIdx+i)
     val raddr = io.toDataPath.pcToDataPathIO.fromDataPathFtqPtr(baseIdx+i).value
     val roffset = io.toDataPath.pcToDataPathIO.fromDataPathFtqOffset(baseIdx+i)
+    val roffsetReg = RegEnable(roffset, ren)
     pcMem.io.ren.get(pcMemIdx) := ren
     pcMem.io.raddr(pcMemIdx) := raddr
-    io.toDataPath.pcToDataPathIO.toDataPathPC(baseIdx+i) := pcMem.io.rdata(pcMemIdx).unGuard.toUInt
+    io.toDataPath.pcToDataPathIO.toDataPathPC(baseIdx+i) := pcMem.io.rdata(pcMemIdx).adjustedBasePcUnGuard(roffsetReg)
   }
 
   for ((pcMemIdx, i) <- pcMemRdIndexes("hybrid").zipWithIndex) {
     println(s"[CtrlBlock] pcMem read port for \"hybrid\" index $i: $pcMemIdx.")
     // load read pcMem (s0) -> get rdata (s1) -> reg next in Memblock (s2) -> reg next in Memblock (s3) -> consumed by pf (s3)
+    val hyOff = RegEnable(io.memHyPcRead(i).offset, io.memHyPcRead(i).valid)
     pcMem.io.ren.get(pcMemIdx) := io.memHyPcRead(i).valid
     pcMem.io.raddr(pcMemIdx) := io.memHyPcRead(i).ptr.value
-    io.memHyPcRead(i).data := pcMem.io.rdata(pcMemIdx).unGuard.toUInt + (RegEnable(io.memHyPcRead(i).offset, io.memHyPcRead(i).valid) << instOffsetBits)
+    io.memHyPcRead(i).data := pcMem.io.rdata(pcMemIdx).adjustedBasePcUnGuard(hyOff) + (hyOff << instOffsetBits)
   }
 
   if (EnableStorePrefetchSMS) {
     for ((pcMemIdx, i) <- pcMemRdIndexes("store").zipWithIndex) {
       println(s"[CtrlBlock] pcMem read port for \"store\" index $i: $pcMemIdx.")
+      val stOff = RegEnable(io.memStPcRead(i).offset, io.memStPcRead(i).valid)
       pcMem.io.ren.get(pcMemIdx) := io.memStPcRead(i).valid
       pcMem.io.raddr(pcMemIdx) := io.memStPcRead(i).ptr.value
       // memStPcRead.data is not right bucasue memStPcRead don't have isRVC
-      io.memStPcRead(i).data := pcMem.io.rdata(pcMemIdx).unGuard.toUInt + (RegEnable(io.memStPcRead(i).offset, io.memStPcRead(i).valid) << instOffsetBits)
+      io.memStPcRead(i).data := pcMem.io.rdata(pcMemIdx).adjustedBasePcUnGuard(stOff) + (stOff << instOffsetBits)
     }
   } else {
     io.memStPcRead.foreach(_.data := 0.U)
@@ -352,9 +365,10 @@ class CtrlBlockImp(
   for ((pcMemIdx, i) <- pcMemRdIndexes("trace").zipWithIndex) {
     println(s"[CtrlBlock] pcMem read port for \"trace\" index $i: $pcMemIdx.")
     val traceValid = trace.toPcMem.blocks(i).valid
+    val traceOff = trace.io.out.toEncoder.blocks(i).bits.ftqOffset.getOrElse(0.U)
     pcMem.io.ren.get(pcMemIdx) := traceValid
     pcMem.io.raddr(pcMemIdx) := trace.toPcMem.blocks(i).bits.ftqIdx.get.value
-    tracePcStart(i) := pcMem.io.rdata(pcMemIdx).unGuard.toUInt
+    tracePcStart(i) := pcMem.io.rdata(pcMemIdx).adjustedBasePcUnGuard(traceOff)
   }
 
   // Trap/Xret only occur in block(0).
@@ -392,7 +406,7 @@ class CtrlBlockImp(
     val nextPcOffset = memViolation.bits.getNextPcOffset()
     loadRedirectPcOffset := Mux(memViolation.bits.flushItself(), thisPcOffset, nextPcOffset)
   }
-  val loadRedirectStartPcRead = pcMem.io.rdata(pcMemRdIndexes("redirect").head).toUInt + loadRedirectPcOffset
+  val loadRedirectStartPcRead = pcMem.io.rdata(pcMemRdIndexes("redirect").head).adjustedBasePc(loadReplay.bits.ftqOffset) + loadRedirectPcOffset
   redirectGen.io.loadReplay.bits.pc := loadRedirectStartPcRead
   redirectGen.io.loadReplay.bits.target := loadRedirectStartPcRead // not typo, target is the same as pc for loadReplay
 
@@ -853,9 +867,14 @@ class CtrlBlockImp(
   }}
   io.toIssueBlock.flush := s1_s3_redirect
 
+  private val pcMemWdata = Wire(new FtqPcMemEntry)
+  pcMemWdata.seg0Pc  := io.frontend.fromFtq.startPc
+  pcMemWdata.seg1Pc  := io.frontend.fromFtq.seg1Pc
+  pcMemWdata.seg2Pc  := io.frontend.fromFtq.seg2Pc
+  pcMemWdata.numSegs := io.frontend.fromFtq.numSegs
   pcMem.io.wen.head   := GatedValidRegNext(io.frontend.fromFtq.wen)
   pcMem.io.waddr.head := RegEnable(io.frontend.fromFtq.ftqIdx, io.frontend.fromFtq.wen)
-  pcMem.io.wdata.head := RegEnable(io.frontend.fromFtq.startPc, io.frontend.fromFtq.wen)
+  pcMem.io.wdata.head := RegEnable(pcMemWdata, io.frontend.fromFtq.wen)
 
   io.toDataPath.flush := s2_s4_redirect
   io.toExuBlock.flush := s2_s4_redirect

@@ -40,6 +40,8 @@ import xiangshan.frontend.bpu.BpuTrain
 import xiangshan.frontend.bpu.BranchAttribute
 import xiangshan.frontend.bpu.BranchInfo
 import xiangshan.frontend.bpu.semantage.IfuToFtqTcFeedbackIO
+import xiangshan.frontend.bpu.semantage.SemantageMacroMispred
+import xiangshan.frontend.bpu.semantage.SemantageMacroTrain
 import xiangshan.frontend.ibuffer.IBufPtr
 import xiangshan.frontend.icache.HasICacheParameters
 import xiangshan.frontend.icache.ICacheCacheLineHelper
@@ -73,6 +75,8 @@ class FtqToBpuIO(implicit p: Parameters) extends FrontendBundle {
   val partialRollbackHasCall: Bool                  = Output(Bool())
   val partialCallBrPc:        Pc                    = Output(Pc())
   val partialCallRetPc:       Pc                    = Output(Pc())
+  val macroTrain:             SemantageMacroTrain   = Output(new SemantageMacroTrain)
+  val macroMispred:           SemantageMacroMispred = Output(new SemantageMacroMispred)
 }
 
 // TODO: unify FetchRequestBundle (Ftq->Ifu) with FtqFetchRequest (Ftq->ICache.MainPipe)
@@ -143,6 +147,8 @@ class FtqToIfuTcPeekEntry(implicit p: Parameters) extends FrontendBundle {
   val ftqIdx:              FtqPtr    = new FtqPtr
   val hasBackendException: Bool      = Bool()
   val hasSatpFlush:        Bool      = Bool()
+  val numSegs:             UInt      = UInt(2.W)
+  val macroHash:           UInt      = UInt(8.W)
 }
 
 class FtqToIfuTcPeekIO(implicit p: Parameters) extends FrontendBundle {
@@ -150,11 +156,19 @@ class FtqToIfuTcPeekIO(implicit p: Parameters) extends FrontendBundle {
   val rawTwoFetchValid: Bool                     = Bool()
 }
 
+class FtqToIfuMacroMetaWrite(implicit p: Parameters) extends FrontendBundle {
+  val wen:       Bool = Bool()
+  val ftqIdx:    UInt = UInt(log2Ceil(FtqSize).W)
+  val numSegs:   UInt = UInt(2.W)
+  val macroHash: UInt = UInt(8.W)
+}
+
 class FtqToIfuIO(implicit p: Parameters) extends FrontendBundle {
-  val redirect:     Valid[Redirect]       = Valid(new Redirect)
-  val flushFromBpu: BpuFlushInfo          = new BpuFlushInfo
-  val topdownInfo:  FrontendTopDownBundle = new FrontendTopDownBundle
-  val tcPeek:       FtqToIfuTcPeekIO      = new FtqToIfuTcPeekIO
+  val redirect:       Valid[Redirect]        = Valid(new Redirect)
+  val flushFromBpu:   BpuFlushInfo           = new BpuFlushInfo
+  val topdownInfo:    FrontendTopDownBundle  = new FrontendTopDownBundle
+  val tcPeek:         FtqToIfuTcPeekIO       = new FtqToIfuTcPeekIO
+  val macroMetaWrite: FtqToIfuMacroMetaWrite = new FtqToIfuMacroMetaWrite
 }
 
 class FrontendRedirect(implicit p: Parameters) extends FrontendBundle {

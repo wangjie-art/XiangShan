@@ -230,6 +230,15 @@ class BpuPrediction(implicit p: Parameters) extends BpuBundle {
   val condSlotMask: UInt = UInt(FetchBlockInstNum.W)
   val predDirMask:  UInt = UInt(FetchBlockInstNum.W)
   val callSlotMask: UInt = UInt(FetchBlockInstNum.W)
+  // Phase 4 (Scheme A): True 3-Taken Macro-Block metadata (numSegs = 1, 2, or 3)
+  val numSegs:    UInt      = UInt(2.W)
+  val seg1Pc:     GuardedPc = GuardedPc()
+  val seg2Pc:     GuardedPc = GuardedPc()
+  val seg1EndPos: UInt      = UInt(CfiPositionWidth.W)
+  val seg2EndPos: UInt      = UInt(CfiPositionWidth.W)
+  val seg1Taken:  Bool      = Bool()
+  val seg2Taken:  Bool      = Bool()
+  val macroHash:  UInt      = UInt(8.W)
   // override valid
   val s2Override: Bool = Bool()
   val s3Override: Bool = Bool()
@@ -246,6 +255,14 @@ class BpuPrediction(implicit p: Parameters) extends BpuBundle {
       UIntToOH(prediction.cfiPosition, FetchBlockInstNum),
       0.U
     )
+    this.numSegs    := 1.U
+    this.seg1Pc     := prediction.target
+    this.seg2Pc     := prediction.target
+    this.seg1EndPos := 0.U
+    this.seg2EndPos := 0.U
+    this.seg1Taken  := false.B
+    this.seg2Taken  := false.B
+    this.macroHash  := 0.U
   }
 }
 

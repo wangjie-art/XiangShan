@@ -37,6 +37,66 @@ class FtqEntry(implicit p: Parameters) extends FtqBundle {
   val startPc:     GuardedPc = GuardedPc()
   val taken:       Bool      = Bool()
   val endPosition: UInt      = UInt(CfiPositionWidth.W)
+  // Phase 4 (Scheme A): True 3-Taken Macro-Block metadata (numSegs = 1, 2, or 3)
+  val numSegs:    UInt      = UInt(2.W)
+  val seg1Pc:     GuardedPc = GuardedPc()
+  val seg2Pc:     GuardedPc = GuardedPc()
+  val seg1EndPos: UInt      = UInt(CfiPositionWidth.W)
+  val seg2EndPos: UInt      = UInt(CfiPositionWidth.W)
+  val seg1Taken:  Bool      = Bool()
+  val seg2Taken:  Bool      = Bool()
+}
+
+/**
+ * Phase 4.1 (Scheme A): 1W Wide-Entry Backend pcMem payload.
+ * Preserves strictly 1 write port on CtrlBlock.pcMem while encoding up to 3 Taken segments
+ * inside the existing 5-bit ftqOffset space:
+ *   - numSegs == 1: seg0 -> [0..31] (64B), base = seg0Pc
+ *   - numSegs == 2: seg0 -> [0..15] (32B), seg1 -> [16..31] (32B, base = seg1Pc - 32)
+ *   - numSegs == 3: seg0 -> [0..15] (32B), seg1 -> [16..23] (16B, base = seg1Pc - 32), seg2 -> [24..31] (16B, base = seg2Pc - 48)
+ */
+class FtqPcMemEntry(implicit p: Parameters) extends FtqBundle {
+  val seg0Pc:  GuardedPc = GuardedPc()
+  val seg1Pc:  GuardedPc = GuardedPc()
+  val seg2Pc:  GuardedPc = GuardedPc()
+  val numSegs: UInt      = UInt(2.W)
+
+  def segIdOf(ftqOffset: UInt): UInt = {
+    Mux(
+      numSegs <= 1.U || !ftqOffset(4),
+      0.U(2.W),
+      Mux(numSegs === 2.U || !ftqOffset(3), 1.U(2.W), 2.U(2.W))
+    )
+  }
+
+  def adjustedBasePc(ftqOffset: UInt): UInt = {
+    val segId = segIdOf(ftqOffset)
+    MuxLookup(segId, seg0Pc.toUInt)(Seq(
+      0.U -> seg0Pc.toUInt,
+      1.U -> (seg1Pc.toUInt - 32.U),
+      2.U -> (seg2Pc.toUInt - 48.U)
+    ))
+  }
+
+  def adjustedBasePcUnGuard(ftqOffset: UInt): UInt = {
+    val segId = segIdOf(ftqOffset)
+    MuxLookup(segId, seg0Pc.unGuard.toUInt)(Seq(
+      0.U -> seg0Pc.unGuard.toUInt,
+      1.U -> (seg1Pc.unGuard.toUInt - 32.U),
+      2.U -> (seg2Pc.unGuard.toUInt - 48.U)
+    ))
+  }
+
+  def predTargetForSeg(ftqOffset: UInt, nextEntrySeg0: UInt): UInt = {
+    val segId = segIdOf(ftqOffset)
+    MuxCase(
+      nextEntrySeg0,
+      Seq(
+        (segId === 0.U && numSegs >= 2.U) -> seg1Pc.unGuard.toUInt,
+        (segId === 1.U && numSegs >= 3.U) -> seg2Pc.unGuard.toUInt
+      )
+    )
+  }
 }
 
 class MetaEntry(implicit p: Parameters) extends FtqBundle {
@@ -97,10 +157,13 @@ class BpuFlushInfo(implicit p: Parameters) extends FtqBundle with HasCircularQue
 }
 
 class FtqToCtrlIO(implicit p: Parameters) extends FtqBundle {
-  // write to backend pc mem
+  // Strictly 1W write to backend wide-entry pcMem
   val wen:     Bool      = Output(Bool())
   val ftqIdx:  UInt      = Output(UInt(FtqPtr.width.W))
   val startPc: GuardedPc = Output(GuardedPc())
+  val seg1Pc:  GuardedPc = Output(GuardedPc())
+  val seg2Pc:  GuardedPc = Output(GuardedPc())
+  val numSegs: UInt      = Output(UInt(2.W))
 }
 
 class PerfMeta(implicit p: Parameters) extends FtqBundle {

@@ -20,6 +20,13 @@ case class SemantageParameters(
     EnableTcTrueBypass:       Boolean = true,
     EnableWayLookupBypass:    Boolean = false, // Phase 2.5: disabled for 3.0 GHz STA (eliminates Meta/ITLB->DataSRAM comb path)
     EnablePredecAutoRepair:   Boolean = true,
+    EnableMacroBtb:           Boolean = true,  // Phase 4 (Scheme A): 3-Taken Macro-Block BTB (64x2 = 128 entries, 1R1W)
+
+    // Phase 4 (Scheme A): 3-Taken Macro-Block BTB (128 entries, 1W pcMem compatible)
+    MacroBtbSets:      Int = 64,
+    MacroBtbWays:      Int = 2,
+    MacroBtbTagBits:   Int = 14,
+    MacroBtbConfWidth: Int = 2,
 
     // Phase 3: 2-Way Set-Associative S1 Single-Cycle Mini-TAGE (2 x 512 x 2-way x 28b = 7.000 KiB, 3.0 GHz clean)
     MtageBanks:       Int = 2,
@@ -93,6 +100,7 @@ case class SemantageParameters(
   require(isPow2(GehlSets) && isPow2(GehlWays))
   require(isPow2(LoopSets) && LoopWays == 4)
   require(isPow2(ShadowShapeSets) && isPow2(ShadowDirectSets) && isPow2(ShadowForkSets))
+  require(isPow2(MacroBtbSets) && MacroBtbWays == 2)
 }
 
 trait HasSemantageParameters extends HasBpuParameters {
@@ -109,6 +117,13 @@ trait HasSemantageParameters extends HasBpuParameters {
   def EnableSemantageTcTrueBypass:     Boolean = semantageParams.EnableTcTrueBypass
   def EnableSemantageWayLookupBypass:  Boolean = semantageParams.EnableWayLookupBypass
   def EnableSemantagePredecAutoRepair: Boolean = semantageParams.EnablePredecAutoRepair
+  def EnableSemantageMacroBtb:         Boolean = semantageParams.EnableMacroBtb
+
+  def MacroBtbSets:      Int = semantageParams.MacroBtbSets
+  def MacroBtbWays:      Int = semantageParams.MacroBtbWays
+  def MacroBtbIdxBits:   Int = log2Ceil(MacroBtbSets)
+  def MacroBtbTagBits:   Int = semantageParams.MacroBtbTagBits
+  def MacroBtbConfWidth: Int = semantageParams.MacroBtbConfWidth
 
   def MtageBanks:       Int     = semantageParams.MtageBanks
   def MtageEntries:     Int     = semantageParams.MtageEntries
