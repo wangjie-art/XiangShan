@@ -1207,8 +1207,10 @@ class Ifu(implicit p: Parameters) extends IfuModule
     (s2_fire && s2_tcFastValid && !s2_tcFastFlush)
   toFtq.tcFeedback.hit              := s2_tcFastValid || s2_tcBypassActive
   toFtq.tcFeedback.grantPf          := traceCacheBanks(0).io.s1_grantPf && traceCacheBanks(1).io.s1_grantPf
-  toFtq.tcFeedback.tcFastConsume    := tcFastS15Fire
-  toFtq.tcFeedback.tcFastConsumeTwo := tcFastS15DualFire
+  toFtq.tcFeedback.tcFastConsume     := tcFastS15Fire
+  toFtq.tcFeedback.tcFastConsumeTwo  := tcFastS15DualFire
+  toFtq.tcFeedback.macroRejectValid  := s2_coldMacroSegFire && !mtfbSegCleanOk
+  toFtq.tcFeedback.macroRejectFtqIdx := s2_fetchBlock(0).ftqIdx.value
 
   /* ** send to IBuffer (Phase 3.3 / 4: unified Cold S2 + Dual-Bank & 3-Taken Macro TC Fast Path S2, zero IBuffer changes) ** */
   io.toIBuffer.valid          := s2_toIBufferValid || s2_tcFastToIBufValid

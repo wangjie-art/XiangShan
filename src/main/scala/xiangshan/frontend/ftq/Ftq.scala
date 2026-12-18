@@ -353,11 +353,11 @@ class Ftq(implicit p: Parameters) extends FtqModule
 
   private val pfAdvancingFdip  = io.toICache.toPrefetch.fire && (prefetchQueue.io.deq.bits.numFdip =/= 0.U)
   private val pfStayingOnMacro = pfAdvancingFdip && pfEntry0IsMacro && ((pfSegIdx + 1.U) < pfEntry0.numSegs)
-  private val nextPfPtr        = Mux(pfStayingOnMacro, pfPtr, pfPtr + prefetchQueue.io.deq.bits.numFdip)
+  private val nextPfPtr        = Mux(pfStayingOnMacro, pfPtr(0), pfPtr + prefetchQueue.io.deq.bits.numFdip)
   private val nextPfSeg        = Mux(pfStayingOnMacro, pfSegIdx + 1.U, 0.U(2.W))
 
   when(pfAdvancingFdip) {
-    when(tcFastConsume && (nextPfPtr(0) <= tcConsumeLastPtr)) {
+    when(tcFastConsume && (nextPfPtr <= tcConsumeLastPtr)) {
       pfPtr    := tcTargetPfPtr
       pfSegIdx := 0.U
     }.otherwise {
@@ -573,8 +573,14 @@ class Ftq(implicit p: Parameters) extends FtqModule
   io.toBpu.partialRollbackHasCall  := redDoPartialRollback && redPreservedCalls.orR
   io.toBpu.partialCallBrPc         := redCallBrPc
   io.toBpu.partialCallRetPc        := PcInit(redCallBrPc.toUInt + 4.U)
-  io.toBpu.macroMispred.valid      := backendRedirect.valid && backendRedirect.bits.isMisPred && (entryQueue(redFtqIdx).numSegs > 1.U)
-  io.toBpu.macroMispred.seg0Pc     := entryQueue(redFtqIdx).startPc
+  private val beMacroMispred    = backendRedirect.valid && backendRedirect.bits.isMisPred && (entryQueue(redFtqIdx).numSegs > 1.U)
+  private val ifuMacroReject    = io.fromIfu.tcFeedback.macroRejectValid && !redirect.valid
+  io.toBpu.macroMispred.valid  := beMacroMispred || ifuMacroReject
+  io.toBpu.macroMispred.seg0Pc := Mux(
+    beMacroMispred,
+    entryQueue(redFtqIdx).startPc,
+    entryQueue(io.fromIfu.tcFeedback.macroRejectFtqIdx).startPc
+  )
 
   resolveQueue.io.backendRedirect    := backendRedirect.valid
   resolveQueue.io.backendRedirectPtr := backendRedirect.bits.ftqIdx

@@ -53,11 +53,13 @@ class IfuToBpuSpeIO(implicit p: Parameters) extends BpuBundle with HasSemantageP
  * Rev 4.0 TC-512 Hit/Miss & L1I Prefetch Grant Feedback from IFU -> FTQ Mode C Shadow Prefetcher & PrefetchQueue.
  */
 class IfuToFtqTcFeedbackIO(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
-  val respValid:        Bool = Bool()
-  val hit:              Bool = Bool()
-  val grantPf:          Bool = Bool()
-  val tcFastConsume:    Bool = Bool()
-  val tcFastConsumeTwo: Bool = Bool()
+  val respValid:         Bool = Bool()
+  val hit:               Bool = Bool()
+  val grantPf:           Bool = Bool()
+  val tcFastConsume:     Bool = Bool()
+  val tcFastConsumeTwo:  Bool = Bool()
+  val macroRejectValid:  Bool = Bool()
+  val macroRejectFtqIdx: UInt = UInt(log2Ceil(FtqSize).W)
 }
 
 /**

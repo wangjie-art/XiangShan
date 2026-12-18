@@ -383,6 +383,7 @@ class SemantageTraceCache(implicit p: Parameters)
      3. Stage 2: Deliver Pre-Expanded 32-bit RVI Uops + 66-bit Closed-Loop SPE Summary Sideband
      -------------------------------------------------------------------------------------------------------------- */
   private val s2_validQ     = RegInit(false.B)
+  private val s2_fromColdQ  = RegInit(false.B)
   private val s2_hitQ       = RegInit(false.B)
   private val s2_dupFilledQ = RegInit(false.B)
   private val s2_bankBEnQ   = RegInit(false.B)
@@ -391,14 +392,18 @@ class SemantageTraceCache(implicit p: Parameters)
   private val s2_endOffsetQ = RegInit(0.U(CfiPositionWidth.W))
   private val s2_takenQ     = RegInit(false.B)
   private val s2_fsIsOffQ   = RegInit(false.B)
+  private val s2_numSegsQ   = RegInit(1.U(2.W))
+  private val s2_macroHashQ = RegInit(0.U(8.W))
   private val s2_startEpoch = RegInit(0.U(TcEpochWidth.W))
 
   when(io.s2_flush) {
     s2_validQ     := false.B
+    s2_fromColdQ  := false.B
     s2_hitQ       := false.B
     s2_dupFilledQ := false.B
   }.elsewhen(io.fastMode && io.fastS15Fire && !io.fastS15Flush && !io.coherencyFlush) {
     s2_validQ     := s15_validQ
+    s2_fromColdQ  := false.B
     s2_hitQ       := s15_hitQ
     s2_dupFilledQ := false.B
     s2_bankBEnQ   := s15_needBankB
@@ -406,6 +411,7 @@ class SemantageTraceCache(implicit p: Parameters)
     s2_startPcQ   := s15_startPcQ
   }.elsewhen(!io.fastMode && io.s1_fire && !io.s1_flush && !io.coherencyFlush) {
     s2_validQ     := s1_validQ
+    s2_fromColdQ  := s1_validQ
     s2_hitQ       := s1_anyHit
     s2_dupFilledQ := s1_dupFilledQ || s1_sameAsFill
     s2_bankBEnQ   := s1_needBankB
@@ -414,9 +420,12 @@ class SemantageTraceCache(implicit p: Parameters)
     s2_endOffsetQ := s1_endOffsetQ
     s2_takenQ     := s1_takenQ
     s2_fsIsOffQ   := s1_fsIsOffQ
+    s2_numSegsQ   := s1_numSegsQ
+    s2_macroHashQ := s1_macroHashQ
     s2_startEpoch := s1_startEpoch
   }.elsewhen(io.s2_fire) {
     s2_validQ     := false.B
+    s2_fromColdQ  := false.B
     s2_hitQ       := false.B
     s2_dupFilledQ := false.B
   }
@@ -504,8 +513,9 @@ class SemantageTraceCache(implicit p: Parameters)
   private val macroCommitWrite = io.enable && sramReady && !io.coherencyFlush &&
     macroPendValid && macroCheckS1Valid && (macroPendEpoch === flushEpoch) && !macroCheckAnyHit
 
-  // Require verified S0->S1->S2 lookup key match for normal fills
-  private val fillKeyMatch = s2_validQ &&
+  // Require verified S0->S1->S2 cold single-block lookup key match for normal fills
+  private val fillKeyMatch = s2_validQ && s2_fromColdQ &&
+    (s2_numSegsQ === 1.U) && (s2_macroHashQ === 0.U) &&
     (calcFullTag(s2_startPcQ) === fillFullTag) &&
     (s2_endOffsetQ === io.fillEndOffset) &&
     (s2_takenQ === io.fillTaken) &&
@@ -523,7 +533,7 @@ class SemantageTraceCache(implicit p: Parameters)
   fillDoWrite := macroCommitWrite || normalFillWrite
   macroCheckS0 := io.enable && sramReady && !io.coherencyFlush &&
     macroPendValid && !macroCheckS1Valid && (macroPendEpoch === flushEpoch) &&
-    !s0_doRead && !io.s1_hold && !fillDoWrite
+    !s0_doRead && !s1_validQ && !io.s1_hold && !fillDoWrite
 
   private val fillDupSkip = io.enable && sramReady && io.fillValid &&
     ((!io.fillIsMacro && fillKeyMatch && !s2_hitOut && s2_dupFilledQ && fillEpochOk) ||
