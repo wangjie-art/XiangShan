@@ -261,9 +261,15 @@ class SemantageS1MiniTage(implicit p: Parameters)
   // Confidence masks to prevent weak newly-allocated/unvisited 3-bit counters (3/4) from overriding uFTB/aBTB or MainBTB
   private val s1_confT1   = VecInit((0 until MtageSlots).map(s => s1_entryT1.ctr(s) <= 2.U || s1_entryT1.ctr(s) >= 5.U)).asUInt
   private val s1_confT2   = VecInit((0 until MtageSlots).map(s => s1_entryT2.ctr(s) <= 2.U || s1_entryT2.ctr(s) >= 5.U)).asUInt
-  // Phase 3.6: Restore clean strong-confidence threshold (ctr <= 1 || ctr >= 6); Phase 3.5 u>0 gate hurt bwaves/astar S1 hits
-  private val s1_strongT1 = VecInit((0 until MtageSlots).map(s => s1_entryT1.ctr(s) <= 1.U || s1_entryT1.ctr(s) >= 6.U)).asUInt
-  private val s1_strongT2 = VecInit((0 until MtageSlots).map(s => s1_entryT2.ctr(s) <= 1.U || s1_entryT2.ctr(s) >= 6.U)).asUInt
+  // Phase 4fix3: Restore Phase 3.5 u>0 gate before overruling aBTB in S1 (fixes S1 Abtb mispred doubling 0.14%->0.26%)
+  private val s1_strongT1 = VecInit((0 until MtageSlots).map { s =>
+    val c = s1_entryT1.ctr(s)
+    (c === 0.U || c === 7.U) || ((c <= 1.U || c >= 6.U) && (s1_entryT1.u > 0.U))
+  }).asUInt
+  private val s1_strongT2 = VecInit((0 until MtageSlots).map { s =>
+    val c = s1_entryT2.ctr(s)
+    (c === 0.U || c === 7.U) || ((c <= 1.U || c >= 6.U) && (s1_entryT2.u > 0.U))
+  }).asUInt
 
   io.s1_provider   := Mux(s1_hitT2, ProvT2, Mux(s1_hitT1, ProvT1, ProvBase))
   io.s1_predDir    := Mux(s1_hitT2, s1_dirT2, Mux(s1_hitT1, s1_dirT1, io.s1_baseDirMask))

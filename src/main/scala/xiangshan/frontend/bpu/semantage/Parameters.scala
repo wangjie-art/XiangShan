@@ -26,7 +26,7 @@ case class SemantageParameters(
     MacroBtbSets:      Int = 64,
     MacroBtbWays:      Int = 2,
     MacroBtbTagBits:   Int = 14,
-    MacroBtbConfWidth: Int = 2,
+    MacroBtbConfWidth: Int = 3,
 
     // Phase 3: 2-Way Set-Associative S1 Single-Cycle Mini-TAGE (2 x 512 x 2-way x 28b = 7.000 KiB, 3.0 GHz clean)
     MtageBanks:       Int = 2,
@@ -37,7 +37,7 @@ case class SemantageParameters(
     MtageCtrWidth:    Int = 3,
     MtageGhrT1Len:    Int = 10,
     MtageGhrT2Len:    Int = 28,
-    MtageUDecayLog2:  Int = 12,
+    MtageUDecayLog2:  Int = 10,
     MtageS1FwdOnColl: Boolean = false, // S1_FWD_ON_COLL = 0 saves ~20 ps for 3.0 GHz loop
 
     // Rev 4.0 2-Entry Ahead-Shadow Buffer (ASB) & 1R1W S3 Controller

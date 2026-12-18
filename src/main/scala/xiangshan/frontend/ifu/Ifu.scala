@@ -631,12 +631,11 @@ class Ifu(implicit p: Parameters) extends IfuModule
   frontendTrigger.io.frontendTrigger := io.frontendTrigger
   private val s2_alignTriggered = frontendTrigger.io.triggered
 
-  /* ** Phase 3.6: 3.0 GHz Pipelined Dual-Bank 2-Taken TC-1K Fast Path with Early Cold-S2/WB Overlap Pre-Warm ** */
-  // F0->F1->F1.5 takes 2 cycles while Cold S2->WB drains in 1 cycle; overlapping F0 with draining Cold S2/WB
-  // eliminates 2 bubble cycles per Cold->Fast switch while preserving 1R1W SRAM safety & !(s2_valid && s2_tcFastValid).
-  private val ifuColdEmpty = !s0_valid && !s1_valid &&
-    !s0_prevEndIsHalfRvi && !s1_prevEndHalfRviInfo.valid && !s2_prevEndIsHalfRviInfo.valid &&
-    !s2_totalEndHalfRvi.valid && !s2_useUncacheFetch
+  /* ** Phase 4fix3: Restore clean !s2_valid && !wbValidWire gate in ifuColdEmpty ** */
+  // Overlapping TC Fast Path F0->F1.5 with a stalled Cold S2 under ibufFull inflated tc_s1_hold (14.9%->18.1%)
+  // and icache_tcFastHold (21.6%->27.9%) and perturbed 470.lbm cadence (-5.8%).
+  private val ifuColdEmpty = !s0_valid && !s1_valid && !s2_valid &&
+    !s0_prevEndIsHalfRvi && !s1_prevEndHalfRviInfo.valid && !s2_prevEndIsHalfRviInfo.valid && !wbValidWire
   private val coldPipeEmpty = io.fromICache.mainPipeEmpty && ifuColdEmpty
 
   private val tcMissValidReg   = RegInit(false.B)

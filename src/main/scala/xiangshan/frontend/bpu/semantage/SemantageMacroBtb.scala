@@ -122,9 +122,10 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
   private val s1_tag        = RegEnable(s0_tag, s0_fire)
   private val s1_rwConflict = RegEnable(s0_rwConflict, false.B, s0_fire)
 
-  // Require saturated confidence (3 consecutive identical chain commits) before activating Macro-Block S1 overlay
-  private val s1_hitW0 = s1_valid && !s1_rwConflict && metaValid(s1_idx)(0) && (metaTag(s1_idx)(0) === s1_tag) && (metaConf(s1_idx)(0) === 3.U)
-  private val s1_hitW1 = s1_valid && !s1_rwConflict && metaValid(s1_idx)(1) && (metaTag(s1_idx)(1) === s1_tag) && (metaConf(s1_idx)(1) === 3.U)
+  // Require saturated confidence (2^MacroBtbConfWidth - 1 = 7 consecutive identical commits) before activating Macro-Block S1 overlay
+  private val maxConf  = ((1 << MacroBtbConfWidth) - 1).U(MacroBtbConfWidth.W)
+  private val s1_hitW0 = s1_valid && !s1_rwConflict && metaValid(s1_idx)(0) && (metaTag(s1_idx)(0) === s1_tag) && (metaConf(s1_idx)(0) === maxConf)
+  private val s1_hitW1 = s1_valid && !s1_rwConflict && metaValid(s1_idx)(1) && (metaTag(s1_idx)(1) === s1_tag) && (metaConf(s1_idx)(1) === maxConf)
   private val s1_hit   = s1_hitW0 || s1_hitW1
   private val s1_way   = s1_hitW1 && !s1_hitW0
 
@@ -170,7 +171,7 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
     metaValid(tIdx)(tWay)     := true.B
     metaTag(tIdx)(tWay)       := tTag
     metaChainHash(tIdx)(tWay) := wChainHash
-    metaConf(tIdx)(tWay)      := Mux(tChainSame, Mux(metaConf(tIdx)(tWay) === 3.U, 3.U, metaConf(tIdx)(tWay) + 1.U), 1.U)
+    metaConf(tIdx)(tWay)      := Mux(tChainSame, Mux(metaConf(tIdx)(tWay) === maxConf, maxConf, metaConf(tIdx)(tWay) + 1.U), 1.U)
     setPlru(tIdx)             := !tWay
   }
 

@@ -155,8 +155,8 @@ class PrefetchQueue(implicit p: Parameters) extends FtqModule
   // Only preempt 2-FDIP with mixed (1-FDIP + 1-Shadow) when FDIP is far ahead (distance >= 12),
   // and only run solo queued shadow prefetch when FDIP is idle or >= 16 blocks ahead.
   private val allowMixedShadow   = io.fdip.distance >= 2.U
-  private val promoteMixedShadow = io.fdip.distance >= 12.U
-  private val allowQueuedSolo    = !fdipPrefetch.has1 || (io.fdip.distance >= 16.U)
+  private val promoteMixedShadow = io.fdip.distance >= 6.U
+  private val allowQueuedSolo    = !fdipPrefetch.has1 || (io.fdip.distance >= 8.U)
 
   // select prefetch source:
   private val selectedPrefetch = MuxCase(
