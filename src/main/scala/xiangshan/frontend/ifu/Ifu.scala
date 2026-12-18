@@ -194,11 +194,13 @@ class Ifu(implicit p: Parameters) extends IfuModule
     s0_prevColdSegId + 1.U,
     0.U(2.W)
   )
-  when(backendRedirect || wbRedirect.valid || uncacheRedirect.valid || s0_flushFromBpu) {
+  private val s0_prevColdFlushedByBpu = fromFtq.flushFromBpu.shouldFlushByStage3(s0_prevColdFtqIdx, s0_prevColdValid) ||
+    fromFtq.flushFromBpu.shouldFlushByStage2(s0_prevColdFtqIdx, s0_prevColdValid)
+  when(backendRedirect || wbRedirect.valid || uncacheRedirect.valid || s0_flushFromBpu || s0_prevColdFlushedByBpu) {
     s0_prevColdValid := false.B
     s0_prevColdSegId := 0.U
   }.elsewhen(s0_fire) {
-    s0_prevColdValid  := s0_macroNumSegs > 1.U
+    s0_prevColdValid  := (s0_macroNumSegs > 1.U) && ((s0_coldSegId + 1.U) < s0_macroNumSegs)
     s0_prevColdFtqIdx := s0_fetchBlock(0).ftqIdx
     s0_prevColdSegId  := s0_coldSegId
   }
@@ -1478,7 +1480,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
     b.valid          := wbValid && checkerRedirect.valid
     b.bits.canTrain  := canTrain && (wbColdSegId === 0.U)
     b.bits.ftqIdx    := Mux(select, ftqIdx(1), ftqIdx(0))
-    b.bits.pc        := Mux(select, startAddr(1), startAddr(0))
+    b.bits.pc        := Mux(select, startAddr(1), startAddr(0) - (wbColdSegShift << 1).asUInt)
     b.bits.taken     := checkerRedirect.bits.taken
     b.bits.ftqOffset := checkerRedirect.bits.endOffset + wbColdSegShift
     b.bits.isRVC     := checkerRedirect.bits.isRVC

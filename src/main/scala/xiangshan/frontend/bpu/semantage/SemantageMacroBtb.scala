@@ -56,6 +56,16 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
     Mux(h === 0.U, 1.U(8.W), h)
   }
 
+  private def calcChainHash(seg1Pc: GuardedPc, seg2Pc: GuardedPc, finalTarget: GuardedPc, numSegs: UInt): UInt = {
+    val p1 = seg1Pc.unGuard.toUInt
+    val p2 = seg2Pc.unGuard.toUInt
+    val ft = finalTarget.unGuard.toUInt
+    val h1 = p1(8, 1) ^ p1(16, 9)
+    val h2 = Mux(numSegs === 3.U, p2(8, 1) ^ p2(16, 9), 0.U(8.W))
+    val hf = ft(8, 1) ^ ft(16, 9)
+    h1 ^ h2 ^ hf ^ Cat(0.U(6.W), numSegs)
+  }
+
   // 1R1W SRAM for Macro-Block payload (64 sets x 2 ways, bypassWrite = false for 3.0 GHz STA)
   private val dataSram = Module(new SRAMTemplate(
     new SemantageMacroEntry,
@@ -72,43 +82,12 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
 
   io.sramResetDone := dataSram.io.resetDone
 
-  // Compact FF shadow directory (128 x 17b = 272 bytes) for 1-cycle zero-port-conflict tag check, conf update & eviction
-  private val metaValid = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(false.B)))
-  private val metaTag   = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(0.U(MacroBtbTagBits.W))))
-  private val metaConf  = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(0.U(MacroBtbConfWidth.W))))
-  private val setPlru   = RegInit(VecInit.fill(MacroBtbSets)(false.B))
-
-  // S0 -> S1 Lookup
-  private val s0_fire = io.stageCtrl.s0_fire && io.enable && io.sramResetDone
-  private val s0_idx  = calcIdx(io.startPc)
-  private val s0_tag  = calcTag(io.startPc)
-
-  dataSram.io.r.apply(s0_fire, s0_idx)
-
-  private val s1_valid = RegEnable(s0_fire, false.B, io.stageCtrl.s0_fire)
-  private val s1_idx   = RegEnable(s0_idx, s0_fire)
-  private val s1_tag   = RegEnable(s0_tag, s0_fire)
-
-  private val s1_hitW0 = s1_valid && metaValid(s1_idx)(0) && (metaTag(s1_idx)(0) === s1_tag) && (metaConf(s1_idx)(0) >= 2.U)
-  private val s1_hitW1 = s1_valid && metaValid(s1_idx)(1) && (metaTag(s1_idx)(1) === s1_tag) && (metaConf(s1_idx)(1) >= 2.U)
-  private val s1_hit   = s1_hitW0 || s1_hitW1
-  private val s1_way   = s1_hitW1 && !s1_hitW0
-
-  private val s1_entry = Mux(s1_way, dataSram.io.r.resp.data(1), dataSram.io.r.resp.data(0))
-
-  io.s1_pred.valid       := s1_hit && (s1_entry.numSegs >= 2.U)
-  io.s1_pred.numSegs     := s1_entry.numSegs
-  io.s1_pred.seg0EndPos  := s1_entry.seg0EndPos
-  io.s1_pred.seg1Pc      := s1_entry.seg1Pc
-  io.s1_pred.seg1EndPos  := s1_entry.seg1EndPos
-  io.s1_pred.seg2Pc      := s1_entry.seg2Pc
-  io.s1_pred.seg2EndPos  := s1_entry.seg2EndPos
-  io.s1_pred.finalTarget := s1_entry.finalTarget
-  io.s1_pred.macroHash   := s1_entry.macroHash
-
-  when(io.stageCtrl.s1_fire && s1_hit) {
-    setPlru(s1_idx) := !s1_way
-  }
+  // Compact FF shadow directory (128 x 25b = 400 bytes) for 1-cycle zero-port-conflict tag/chain-hash check, conf update & eviction
+  private val metaValid     = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(false.B)))
+  private val metaTag       = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(0.U(MacroBtbTagBits.W))))
+  private val metaChainHash = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(0.U(8.W))))
+  private val metaConf      = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(0.U(MacroBtbConfWidth.W))))
+  private val setPlru       = RegInit(VecInit.fill(MacroBtbSets)(false.B))
 
   // Train & Mispred Eviction (mispred has priority over train on the same cycle)
   private val mIdx   = calcIdx(io.mispred.seg0Pc)
@@ -130,6 +109,44 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
   private val doMispred = io.enable && io.sramResetDone && io.mispred.valid
   private val doTrain   = io.enable && io.sramResetDone && io.train.valid && !doMispred && (io.train.numSegs >= 2.U)
 
+  // S0 -> S1 Lookup (guard against bypassWrite = false read-during-write hazard on the same set)
+  private val s0_fire       = io.stageCtrl.s0_fire && io.enable && io.sramResetDone
+  private val s0_idx        = calcIdx(io.startPc)
+  private val s0_tag        = calcTag(io.startPc)
+  private val s0_rwConflict = doTrain && (tIdx === s0_idx)
+
+  dataSram.io.r.apply(s0_fire, s0_idx)
+
+  private val s1_valid      = RegEnable(s0_fire, false.B, io.stageCtrl.s0_fire)
+  private val s1_idx        = RegEnable(s0_idx, s0_fire)
+  private val s1_tag        = RegEnable(s0_tag, s0_fire)
+  private val s1_rwConflict = RegEnable(s0_rwConflict, false.B, s0_fire)
+
+  // Require saturated confidence (3 consecutive identical chain commits) before activating Macro-Block S1 overlay
+  private val s1_hitW0 = s1_valid && !s1_rwConflict && metaValid(s1_idx)(0) && (metaTag(s1_idx)(0) === s1_tag) && (metaConf(s1_idx)(0) === 3.U)
+  private val s1_hitW1 = s1_valid && !s1_rwConflict && metaValid(s1_idx)(1) && (metaTag(s1_idx)(1) === s1_tag) && (metaConf(s1_idx)(1) === 3.U)
+  private val s1_hit   = s1_hitW0 || s1_hitW1
+  private val s1_way   = s1_hitW1 && !s1_hitW0
+
+  private val s1_entry = Mux(s1_way, dataSram.io.r.resp.data(1), dataSram.io.r.resp.data(0))
+
+  io.s1_pred.valid       := s1_hit && (s1_entry.numSegs >= 2.U)
+  io.s1_pred.numSegs     := s1_entry.numSegs
+  io.s1_pred.seg0EndPos  := s1_entry.seg0EndPos
+  io.s1_pred.seg1Pc      := s1_entry.seg1Pc
+  io.s1_pred.seg1EndPos  := s1_entry.seg1EndPos
+  io.s1_pred.seg2Pc      := s1_entry.seg2Pc
+  io.s1_pred.seg2EndPos  := s1_entry.seg2EndPos
+  io.s1_pred.finalTarget := s1_entry.finalTarget
+  io.s1_pred.macroHash   := s1_entry.macroHash
+
+  when(io.stageCtrl.s1_fire && s1_hit) {
+    setPlru(s1_idx) := !s1_way
+  }
+
+  private val wChainHash = calcChainHash(io.train.seg1Pc, io.train.seg2Pc, io.train.finalTarget, io.train.numSegs)
+  private val tChainSame = tHit && (metaChainHash(tIdx)(tWay) === wChainHash)
+
   private val wEntry = Wire(new SemantageMacroEntry)
   wEntry.numSegs     := io.train.numSegs
   wEntry.seg0EndPos  := io.train.seg0EndPos
@@ -150,10 +167,11 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
       metaConf(mIdx)(1)  := 0.U
     }
   }.elsewhen(doTrain) {
-    metaValid(tIdx)(tWay) := true.B
-    metaTag(tIdx)(tWay)   := tTag
-    metaConf(tIdx)(tWay)  := Mux(tHit, Mux(metaConf(tIdx)(tWay) === 3.U, 3.U, metaConf(tIdx)(tWay) + 1.U), 1.U)
-    setPlru(tIdx)         := !tWay
+    metaValid(tIdx)(tWay)     := true.B
+    metaTag(tIdx)(tWay)       := tTag
+    metaChainHash(tIdx)(tWay) := wChainHash
+    metaConf(tIdx)(tWay)      := Mux(tChainSame, Mux(metaConf(tIdx)(tWay) === 3.U, 3.U, metaConf(tIdx)(tWay) + 1.U), 1.U)
+    setPlru(tIdx)             := !tWay
   }
 
   dataSram.io.w.apply(doTrain, wEntry, tIdx, Mux(tWay, "b10".U(2.W), "b01".U(2.W)))
