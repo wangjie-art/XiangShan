@@ -57,6 +57,7 @@ class SemantageLoop(implicit p: Parameters)
 
   private val setBits = log2Ceil(LoopSets) // 4 bits for 16 sets
   private val maxConf = ((1 << LoopConfWidth) - 1).U(LoopConfWidth.W)
+  private val ovrConf = 9.U(LoopConfWidth.W) // Phase 3.6: 3 consecutive identical loop exits (3->6->9) unlocks loop override
   private val maxAge  = ((1 << LoopAgeWidth) - 1).U(LoopAgeWidth.W)
 
   private val table = RegInit(
@@ -123,7 +124,7 @@ class SemantageLoop(implicit p: Parameters)
     val predTaken   = Mux(isExitIter, !entry.dir, entry.dir)
 
     s1_hitVec(i)  := hit
-    s1_ovrVec(i)  := hit && entry.specValid && (entry.conf === maxConf) && (entry.pastIter > 1.U)
+    s1_ovrVec(i)  := hit && entry.specValid && (entry.conf >= ovrConf) && (entry.pastIter > 1.U)
     s1_predVec(i) := predTaken
     s1_wayVec(i)  := selWay
     s1_setVec(i)  := selSet
@@ -174,7 +175,7 @@ class SemantageLoop(implicit p: Parameters)
     0.U
   )
   private val s2_lockNow = !s2_selEntry.specValid && !s2_obsContinuing &&
-    (s2_selEntry.conf === maxConf) && (s2_rawNext === s2_selEntry.pastIter)
+    (s2_selEntry.conf >= ovrConf) && (s2_rawNext === s2_selEntry.pastIter)
 
   s2_willIncSpec  := s2_hasLoopHit && (s2_selEntry.pastIter > 1.U)
   s2_incWay       := s2_selWay

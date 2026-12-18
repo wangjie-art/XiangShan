@@ -123,8 +123,8 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val enableTcTrueBypass =
     (frontendParameters.bpuParameters.semantageParameters.EnableTraceCache &&
       frontendParameters.bpuParameters.semantageParameters.EnableTcTrueBypass).B
-  // Phase 3.5: Bank by pc(6) ^ pc(5) ^ pc(4) so 64B seq, 32B taken, & 16B RVC taken targets balance 50/50
-  private def tcBankOf(pc: UInt): Bool = pc(6) ^ pc(5) ^ pc(4)
+  // Phase 3.6: Restore pc(6) ^ pc(5) bank hash (64B/32B stride balance; pc(4) hurt cross-bank dual-probe -37%)
+  private def tcBankOf(pc: UInt): Bool = pc(6) ^ pc(5)
   private val tcFastS0Fire0     = WireInit(false.B)
   private val tcFastS0Bank1Fire = WireInit(false.B)
   private val tcFastS0SamePcFire = WireInit(false.B)
@@ -592,9 +592,12 @@ class Ifu(implicit p: Parameters) extends IfuModule
   frontendTrigger.io.frontendTrigger := io.frontendTrigger
   private val s2_alignTriggered = frontendTrigger.io.triggered
 
-  /* ** Phase 3.3: 3.0 GHz Pipelined Dual-Bank 2-Taken Cross-Branch TC-1K Fast Path (F0 -> F1 -> F1.5 -> F2) ** */
-  private val ifuColdEmpty = !s0_valid && !s1_valid && !s2_valid &&
-    !s0_prevEndIsHalfRvi && !s1_prevEndHalfRviInfo.valid && !s2_prevEndIsHalfRviInfo.valid && !wbValidWire
+  /* ** Phase 3.6: 3.0 GHz Pipelined Dual-Bank 2-Taken TC-1K Fast Path with Early Cold-S2/WB Overlap Pre-Warm ** */
+  // F0->F1->F1.5 takes 2 cycles while Cold S2->WB drains in 1 cycle; overlapping F0 with draining Cold S2/WB
+  // eliminates 2 bubble cycles per Cold->Fast switch while preserving 1R1W SRAM safety & !(s2_valid && s2_tcFastValid).
+  private val ifuColdEmpty = !s0_valid && !s1_valid &&
+    !s0_prevEndIsHalfRvi && !s1_prevEndHalfRviInfo.valid && !s2_prevEndIsHalfRviInfo.valid &&
+    !s2_totalEndHalfRvi.valid && !s2_useUncacheFetch
   private val coldPipeEmpty = io.fromICache.mainPipeEmpty && ifuColdEmpty
 
   private val tcMissValidReg   = RegInit(false.B)
@@ -724,7 +727,8 @@ class Ifu(implicit p: Parameters) extends IfuModule
   tcFastS0Bank1      := tcBankOf(tcFastS0Req1.startVAddr.toUInt)
   tcFastS0Fire0      := tcFastMode && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked
   tcFastS0Bank1Fire  := tcFastS0Fire0 && tcPeekEligible(tcFastS0Req1) && (tcFastS0Bank0 =/= tcFastS0Bank1)
-  tcFastS0SamePcFire := tcFastS0Fire0 && tcPeekEligible(tcFastS0Req1) && tcFastS0SamePcAllowed
+  // Phase 3.6: Gate Same-PC 2x replay on s2_ready so IBuffer backpressure never inflates tc_s1_hold
+  tcFastS0SamePcFire := tcFastS0Fire0 && tcPeekEligible(tcFastS0Req1) && tcFastS0SamePcAllowed && s2_ready
   tcFastS0Fire1      := tcFastS0Bank1Fire || tcFastS0SamePcFire
   tcFastS0Squash     := false.B
 

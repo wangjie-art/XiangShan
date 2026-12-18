@@ -30,7 +30,7 @@ case class SemantageParameters(
     MtageCtrWidth:    Int = 3,
     MtageGhrT1Len:    Int = 10,
     MtageGhrT2Len:    Int = 28,
-    MtageUDecayLog2:  Int = 10,
+    MtageUDecayLog2:  Int = 12,
     MtageS1FwdOnColl: Boolean = false, // S1_FWD_ON_COLL = 0 saves ~20 ps for 3.0 GHz loop
 
     // Rev 4.0 2-Entry Ahead-Shadow Buffer (ASB) & 1R1W S3 Controller

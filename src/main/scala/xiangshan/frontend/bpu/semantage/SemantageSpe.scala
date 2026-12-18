@@ -614,7 +614,8 @@ class SemantageSpe(implicit p: Parameters)
     Mux(s1_brOpHits(w), packSemanticFeat(s1_brOps(w), true.B, s1_ghrTail(15, 0)), 0.U(64.W))
   })
 
-  private val s1_mergedSemFeat = s1_semFeats.reduce(_ ^ _)
+  // Phase 3.6: Avoid destructive XOR aliasing across multiple conditional branches in the same fetch block
+  private val s1_mergedSemFeat = Mux(s1_brOpHits.asUInt.orR, PriorityMux(s1_brOpHits, s1_semFeats), 0.U(64.W))
   private val s1_ppuIdx = VecInit(PpuGehlLengths.zipWithIndex.map { case (span, i) =>
     gehlIndex(s1_pcUInt, s1_mergedSemFeat, s1_ghrTail, span, 30 + i)
   })
