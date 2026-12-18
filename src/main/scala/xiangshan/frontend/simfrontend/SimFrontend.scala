@@ -267,6 +267,9 @@ class SimFrontendInlinedImp(outer: FrontendInlined) extends FrontendInlinedImpBa
   io.backend.fromFtq.wen     := fetchHelper.io.out_ftqPackData(6)
   io.backend.fromFtq.ftqIdx  := fetchHelper.io.out_ftqPackData(5, 0)
   io.backend.fromFtq.startPc := GuardedPcInit(fetchHelper.io.out_ftqPc(GuardedVAddrBits - 1, 0))
+  io.backend.fromFtq.seg1Pc  := io.backend.fromFtq.startPc
+  io.backend.fromFtq.seg2Pc  := io.backend.fromFtq.startPc
+  io.backend.fromFtq.numSegs := 1.U
 
   XSPerfAccumulate("all_redirect", io.backend.toFtq.redirect.valid)
   XSPerfAccumulate("mispred_redirect", io.backend.toFtq.redirect.valid && io.backend.toFtq.redirect.bits.isMisPred)

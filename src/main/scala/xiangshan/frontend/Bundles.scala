@@ -149,6 +149,8 @@ class FtqToIfuTcPeekEntry(implicit p: Parameters) extends FrontendBundle {
   val hasSatpFlush:        Bool      = Bool()
   val numSegs:             UInt      = UInt(2.W)
   val macroHash:           UInt      = UInt(8.W)
+  val seg1Pc:              GuardedPc = GuardedPc()
+  val seg2Pc:              GuardedPc = GuardedPc()
 }
 
 class FtqToIfuTcPeekIO(implicit p: Parameters) extends FrontendBundle {

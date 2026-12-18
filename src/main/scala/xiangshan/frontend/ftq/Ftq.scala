@@ -427,6 +427,8 @@ class Ftq(implicit p: Parameters) extends FtqModule
     peek.ftqIdx              := ptr
     peek.numSegs             := entry.numSegs
     peek.macroHash           := macroHashQueue(ptr.value)
+    peek.seg1Pc              := entry.seg1Pc
+    peek.seg2Pc              := entry.seg2Pc
     peek.hasBackendException := backendFlagPtr === ptr && backendException.hasException
     peek.hasSatpFlush        := backendFlagPtr === ptr && hasSatpFlush
   }

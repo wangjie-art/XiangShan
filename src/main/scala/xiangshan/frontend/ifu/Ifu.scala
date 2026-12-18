@@ -39,6 +39,7 @@ import xiangshan.frontend.FtqToIfuIO
 import xiangshan.frontend.FtqToIfuTcPeekEntry
 import xiangshan.frontend.GuardedPc
 import xiangshan.frontend.Pc
+import xiangshan.frontend.PcInit
 import xiangshan.frontend.ftq.FtqPtr
 import xiangshan.frontend.ICacheToIfuIO
 import xiangshan.frontend.IfuToBackendIO
@@ -897,9 +898,23 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val s2_tcFastLastLane0            = s2_alignShiftNum +& s2_tcFastCnt0Reg - 1.U
   private val s2_tcFastLastLane1            = s2_alignShiftNum +& s2_tcFastUopCnt - 1.U
   private val s2_tcFastAlignedPc = VecInit((0 until IBufferEnqueueWidth).map { i =>
-    val baseStart = Mux(s2_tcFastAlignedInB1(i), s2_tcFastReq1.startVAddr, s2_tcFastReq0.startVAddr)
-    val startOff  = Mux(s2_tcFastAlignedIsRvc(i), s2_tcFastAlignedEndOff(i), s2_tcFastAlignedEndOff(i) - 1.U)
-    (baseStart + (startOff << 1).asUInt).unGuard
+    val startOff = Mux(s2_tcFastAlignedIsRvc(i), s2_tcFastAlignedEndOff(i), s2_tcFastAlignedEndOff(i) - 1.U)
+    val macroBaseUInt = Mux(
+      !startOff(4),
+      s2_tcFastReq0.startVAddr.unGuard.toUInt,
+      Mux(
+        (s2_tcFastReq0.numSegs === 2.U) || !startOff(3),
+        s2_tcFastReq0.seg1Pc.unGuard.toUInt - 32.U,
+        s2_tcFastReq0.seg2Pc.unGuard.toUInt - 48.U
+      )
+    )
+    val normalBaseUInt = Mux(
+      s2_tcFastAlignedInB1(i),
+      s2_tcFastReq1.startVAddr.unGuard.toUInt,
+      s2_tcFastReq0.startVAddr.unGuard.toUInt
+    )
+    val baseStartUInt = Mux(s2_tcFastReq0.numSegs > 1.U, macroBaseUInt, normalBaseUInt)
+    PcInit(baseStartUInt + (startOff << 1).asUInt)
   })
   private val s2_tcFastAlignedFoldPc = VecInit(s2_tcFastAlignedPc.map(pc => XORFold(pc(VAddrBits - 1, 1), MemPredPCWidth)))
   private val s2_tcFastPredTaken = VecInit((0 until IBufferEnqueueWidth).map { i =>
@@ -1445,6 +1460,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val wbFirstEndHalfRvi = RegEnable(s2_firstEndHalfRvi, wbEnable)
   private val wbTotalEndHalfRvi = RegEnable(s2_totalEndHalfRvi, wbEnable)
   private val wbColdSegId       = RegEnable(s2_coldSegId, 0.U(2.W), wbEnable)
+  private val wbColdSegShift    = RegEnable(s2_coldSegShift, 0.U(CfiPositionWidth.W), wbEnable)
 
   s2_wbNotFlush := (wbAlignFetchBlock(0).ftqIdx === s2_fetchBlock(0).ftqIdx) && (wbColdSegId === s2_coldSegId) && s2_valid && wbValid
 
@@ -1462,7 +1478,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
     b.bits.ftqIdx    := Mux(select, ftqIdx(1), ftqIdx(0))
     b.bits.pc        := Mux(select, startAddr(1), startAddr(0))
     b.bits.taken     := checkerRedirect.bits.taken
-    b.bits.ftqOffset := checkerRedirect.bits.endOffset
+    b.bits.ftqOffset := checkerRedirect.bits.endOffset + wbColdSegShift
     b.bits.isRVC     := checkerRedirect.bits.isRVC
     b.bits.attribute := checkerRedirect.bits.attribute
     b.bits.target    := checkerRedirect.bits.target.toUInt
