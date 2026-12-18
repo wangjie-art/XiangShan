@@ -123,7 +123,8 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val enableTcTrueBypass =
     (frontendParameters.bpuParameters.semantageParameters.EnableTraceCache &&
       frontendParameters.bpuParameters.semantageParameters.EnableTcTrueBypass).B
-  private def tcBankOf(pc: UInt): Bool = pc(5)
+  // Phase 3.4: Bank by pc(6) ^ pc(5) so all sequential 64B blocks (+0x40) alternate banks & 32B taken targets balance 50/50
+  private def tcBankOf(pc: UInt): Bool = pc(6) ^ pc(5)
   private val tcFastS0Fire0     = WireInit(false.B)
   private val tcFastS0Fire1     = WireInit(false.B)
   private val tcFastS0Squash    = WireInit(false.B)

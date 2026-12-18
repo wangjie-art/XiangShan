@@ -148,8 +148,9 @@ class SemantageS1MiniTage(implicit p: Parameters)
   private val s2_startPcBit5 = RegEnable(io.s1_startPc(FetchBlockAlignWidth), false.B, s1_fire)
   private val s3_startPcBit5 = RegEnable(s2_startPcBit5, false.B, s2_fire)
 
-  private val s1_effPredDir = (io.s1_predDir & io.s1_predConf) | (io.s1_baseDirMask & (~io.s1_predConf).asUInt)
-  private val s1_ghrPost    = mtageGhrShiftBlock(s1_ghrPre, io.s1_baseSlotMask, s1_effPredDir)
+  private val s1_effPredDir  = (io.s1_predDir & io.s1_predConf) | (io.s1_baseDirMask & (~io.s1_predConf).asUInt)
+  private val s1_baseGhrPost = mtageGhrShiftBlock(s1_ghrPre, io.s1_baseSlotMask, io.s1_baseDirMask)
+  private val s1_ghrPost     = mtageGhrShiftBlock(s1_ghrPre, io.s1_baseSlotMask, s1_effPredDir)
   private val s2_ghrPost = mtageGhrShiftBlock(s2_ghrPre, io.s2_slotMask, io.s2_dirMask)
   private val s3_ghrPost = mtageGhrShiftBlock(s3_ghrPre, io.s3_slotMask, io.s3_dirMask)
 
@@ -166,15 +167,15 @@ class SemantageS1MiniTage(implicit p: Parameters)
     mtageGhrShiftBlock(rMeta.ghrPre, effSlots, effDirs)
   }
 
-  // Phase 2.5 (3.0 GHz STA): break single-cycle S1-SRAM -> S0-SRAM GHR loop.
-  // s0_ghrDirect bypasses only pure-FF redirect / S2 / S3 overrides; s1_fire updates ghrReg at clock edge.
-  // s1_ghrPre captures exact io.s0_ghr used at S0 so lookup & T0 training remain 100% bit-exact.
+  // Phase 3.4 (3.0 GHz STA): forward zero-SRAM-latency s1_baseGhrPost (from uFTB/aBTB base dir, no sramT1/T2 dependency)
+  // into s0_ghrDirect & io.s1_nextGhr so ASB tags match 100% bit-exact without any S1-SRAM -> S0-SRAM loop!
   private val s0_ghrDirect = MuxCase(
     ghrReg,
     Seq(
       io.redirect.valid -> redirGhr,
       io.s3_override    -> s3_ghrPost,
-      io.s2_override    -> s2_ghrPost
+      io.s2_override    -> s2_ghrPost,
+      s1_fire           -> s1_baseGhrPost
     )
   )
   when(io.enable && (io.redirect.valid || io.s3_override || io.s2_override || s1_fire)) {
@@ -191,7 +192,7 @@ class SemantageS1MiniTage(implicit p: Parameters)
 
   io.s0_ghr     := s0_ghrDirect
   io.s1_ghr     := s1_ghrPre
-  io.s1_nextGhr := s1_ghrPost
+  io.s1_nextGhr := s1_baseGhrPost
 
   /* --------------------------------------------------------------------------------------------------------------
      2. S0 -> S1 Parallel Lookup & 3:1 Provider Selection (T2 > T1 > uFTB/aBTB Base)
@@ -228,10 +229,27 @@ class SemantageS1MiniTage(implicit p: Parameters)
   when(s1_fire) {
     victimToggle := !victimToggle
   }
-  private val s1_allocWayT1 = Mux(!s1_t1Ways(0).u || (s1_t1Ways(0).tag === 0.U), false.B,
-    Mux(!s1_t1Ways(1).u || (s1_t1Ways(1).tag === 0.U), true.B, victimToggle))
-  private val s1_allocWayT2 = Mux(!s1_t2Ways(0).u || (s1_t2Ways(0).tag === 0.U), false.B,
-    Mux(!s1_t2Ways(1).u || (s1_t2Ways(1).tag === 0.U), true.B, !victimToggle))
+  // Phase 3.4: Empty way first -> single unuseful way -> round-robin toggle (eliminates Way-1 starvation)
+  private val s1_t1Empty0 = s1_t1Ways(0).tag === 0.U
+  private val s1_t1Empty1 = s1_t1Ways(1).tag === 0.U
+  private val s1_allocWayT1 = Mux(
+    s1_t1Empty0, false.B,
+    Mux(
+      s1_t1Empty1, true.B,
+      Mux(!s1_t1Ways(0).u && s1_t1Ways(1).u, false.B,
+        Mux(s1_t1Ways(0).u && !s1_t1Ways(1).u, true.B, victimToggle))
+    )
+  )
+  private val s1_t2Empty0 = s1_t2Ways(0).tag === 0.U
+  private val s1_t2Empty1 = s1_t2Ways(1).tag === 0.U
+  private val s1_allocWayT2 = Mux(
+    s1_t2Empty0, false.B,
+    Mux(
+      s1_t2Empty1, true.B,
+      Mux(!s1_t2Ways(0).u && s1_t2Ways(1).u, false.B,
+        Mux(s1_t2Ways(0).u && !s1_t2Ways(1).u, true.B, !victimToggle))
+    )
+  )
 
   private val s1_selWayT1 = Mux(s1_hitT1, s1_hitWayT1, s1_allocWayT1)
   private val s1_selWayT2 = Mux(s1_hitT2, s1_hitWayT2, s1_allocWayT2)
