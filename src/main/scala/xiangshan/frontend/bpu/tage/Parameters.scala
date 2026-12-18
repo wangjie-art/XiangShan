@@ -24,20 +24,18 @@ case class TageParameters(
     TableInfos: Seq[TageTableInfo] = Seq(
       // TageTableInfo(Size, NumWays, HistoryLength)
       // Size = NumSets * NumWays * NumBanks
-      // SEMANTAGE-XS Ultra: 12-table Capacity-Aware Bank-Dense TAGE spanning 4..2173b path history
-      // (NumTables = 12 <= 15 LFSR bound; PhrHistoryLength auto-scales from MaxTableHistoryLength)
+      // Phase 4fix4: 10-table TAGE preserving baseline's exact 8 proven geometric spans (4..397) + 2 long tables (577, 739)
+      // Eliminates 12-table 2173b warmup/allocation dilution on short SimPoints (reasonTAGE 0.313% -> <= 0.289% baseline)
       new TageTableInfo(4096, 2, 4),
-      new TageTableInfo(4096, 2, 8),
-      new TageTableInfo(4096, 2, 15),
-      new TageTableInfo(4096, 2, 27),
-      new TageTableInfo(4096, 2, 48),
-      new TageTableInfo(4096, 2, 84),
-      new TageTableInfo(4096, 2, 146),
-      new TageTableInfo(4096, 2, 251),
-      new TageTableInfo(4096, 2, 431),
-      new TageTableInfo(4096, 2, 739),
-      new TageTableInfo(4096, 2, 1267),
-      new TageTableInfo(4096, 2, 2173)
+      new TageTableInfo(4096, 2, 9),
+      new TageTableInfo(4096, 2, 17),
+      new TageTableInfo(4096, 2, 29),
+      new TageTableInfo(4096, 2, 56),
+      new TageTableInfo(4096, 2, 109),
+      new TageTableInfo(4096, 2, 211),
+      new TageTableInfo(4096, 2, 397),
+      new TageTableInfo(4096, 2, 577),
+      new TageTableInfo(4096, 2, 739)
     ),
     NumBanks:              Int = 4, // to alleviate read-write conflicts in single-port SRAM
     TagWidth:              Int = 13,

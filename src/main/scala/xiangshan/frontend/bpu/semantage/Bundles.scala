@@ -191,8 +191,10 @@ class SemantageMacroEntry(implicit p: Parameters) extends BpuBundle with HasSema
   val seg0EndPos:  UInt      = UInt(CfiPositionWidth.W)
   val seg1Pc:      GuardedPc = GuardedPc()
   val seg1EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg1IsCond:  Bool      = Bool()
   val seg2Pc:      GuardedPc = GuardedPc()
   val seg2EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg2IsCond:  Bool      = Bool()
   val finalTarget: GuardedPc = GuardedPc()
   val macroHash:   UInt      = UInt(8.W)
 }
@@ -203,8 +205,10 @@ class SemantageMacroPred(implicit p: Parameters) extends BpuBundle with HasSeman
   val seg0EndPos:  UInt      = UInt(CfiPositionWidth.W)
   val seg1Pc:      GuardedPc = GuardedPc()
   val seg1EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg1IsCond:  Bool      = Bool()
   val seg2Pc:      GuardedPc = GuardedPc()
   val seg2EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg2IsCond:  Bool      = Bool()
   val finalTarget: GuardedPc = GuardedPc()
   val macroHash:   UInt      = UInt(8.W)
 }
@@ -215,8 +219,10 @@ class SemantageMacroTrain(implicit p: Parameters) extends BpuBundle with HasSema
   val seg0EndPos:  UInt      = UInt(CfiPositionWidth.W)
   val seg1Pc:      GuardedPc = GuardedPc()
   val seg1EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg1IsCond:  Bool      = Bool()
   val seg2Pc:      GuardedPc = GuardedPc()
   val seg2EndPos:  UInt      = UInt(CfiPositionWidth.W)
+  val seg2IsCond:  Bool      = Bool()
   val finalTarget: GuardedPc = GuardedPc()
   val numSegs:     UInt      = UInt(2.W) // 2 or 3
 }

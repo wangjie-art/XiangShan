@@ -84,6 +84,7 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
 
   // Compact FF shadow directory (128 x 25b = 400 bytes) for 1-cycle zero-port-conflict tag/chain-hash check, conf update & eviction
   private val metaValid     = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(false.B)))
+  private val metaBanned    = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(false.B)))
   private val metaTag       = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(0.U(MacroBtbTagBits.W))))
   private val metaChainHash = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(0.U(8.W))))
   private val metaConf      = RegInit(VecInit.fill(MacroBtbSets)(VecInit.fill(MacroBtbWays)(0.U(MacroBtbConfWidth.W))))
@@ -106,8 +107,9 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
     Mux(!metaValid(tIdx)(0), false.B, Mux(!metaValid(tIdx)(1), true.B, setPlru(tIdx)))
   )
 
-  private val doMispred = io.enable && io.sramResetDone && io.mispred.valid
-  private val doTrain   = io.enable && io.sramResetDone && io.train.valid && !doMispred && (io.train.numSegs >= 2.U)
+  private val tHitBanned = tHit && metaBanned(tIdx)(tWay)
+  private val doMispred  = io.enable && io.sramResetDone && io.mispred.valid
+  private val doTrain    = io.enable && io.sramResetDone && io.train.valid && !doMispred && !tHitBanned && (io.train.numSegs >= 2.U)
 
   // S0 -> S1 Lookup (guard against bypassWrite = false read-during-write hazard on the same set)
   private val s0_fire       = io.stageCtrl.s0_fire && io.enable && io.sramResetDone
@@ -122,10 +124,10 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
   private val s1_tag        = RegEnable(s0_tag, s0_fire)
   private val s1_rwConflict = RegEnable(s0_rwConflict, false.B, s0_fire)
 
-  // Require saturated confidence (2^MacroBtbConfWidth - 1 = 7 consecutive identical commits) before activating Macro-Block S1 overlay
+  // Require saturated confidence (maxConf = 15: 4 commits for direct JAL tails, 15 for pure-cond tails) and not banned
   private val maxConf  = ((1 << MacroBtbConfWidth) - 1).U(MacroBtbConfWidth.W)
-  private val s1_hitW0 = s1_valid && !s1_rwConflict && metaValid(s1_idx)(0) && (metaTag(s1_idx)(0) === s1_tag) && (metaConf(s1_idx)(0) === maxConf)
-  private val s1_hitW1 = s1_valid && !s1_rwConflict && metaValid(s1_idx)(1) && (metaTag(s1_idx)(1) === s1_tag) && (metaConf(s1_idx)(1) === maxConf)
+  private val s1_hitW0 = s1_valid && !s1_rwConflict && metaValid(s1_idx)(0) && !metaBanned(s1_idx)(0) && (metaTag(s1_idx)(0) === s1_tag) && (metaConf(s1_idx)(0) === maxConf)
+  private val s1_hitW1 = s1_valid && !s1_rwConflict && metaValid(s1_idx)(1) && !metaBanned(s1_idx)(1) && (metaTag(s1_idx)(1) === s1_tag) && (metaConf(s1_idx)(1) === maxConf)
   private val s1_hit   = s1_hitW0 || s1_hitW1
   private val s1_way   = s1_hitW1 && !s1_hitW0
 
@@ -136,8 +138,10 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
   io.s1_pred.seg0EndPos  := s1_entry.seg0EndPos
   io.s1_pred.seg1Pc      := s1_entry.seg1Pc
   io.s1_pred.seg1EndPos  := s1_entry.seg1EndPos
+  io.s1_pred.seg1IsCond  := s1_entry.seg1IsCond
   io.s1_pred.seg2Pc      := s1_entry.seg2Pc
   io.s1_pred.seg2EndPos  := s1_entry.seg2EndPos
+  io.s1_pred.seg2IsCond  := s1_entry.seg2IsCond
   io.s1_pred.finalTarget := s1_entry.finalTarget
   io.s1_pred.macroHash   := s1_entry.macroHash
 
@@ -153,25 +157,33 @@ class SemantageMacroBtb(implicit p: Parameters) extends BpuModule with HasSemant
   wEntry.seg0EndPos  := io.train.seg0EndPos
   wEntry.seg1Pc      := io.train.seg1Pc
   wEntry.seg1EndPos  := io.train.seg1EndPos
+  wEntry.seg1IsCond  := io.train.seg1IsCond
   wEntry.seg2Pc      := io.train.seg2Pc
   wEntry.seg2EndPos  := io.train.seg2EndPos
+  wEntry.seg2IsCond  := io.train.seg2IsCond
   wEntry.finalTarget := io.train.finalTarget
   wEntry.macroHash   := calcMacroHash(io.train.seg1Pc, io.train.seg2Pc, io.train.numSegs)
 
+  private val tIsPureDirect = !io.train.seg1IsCond && !((io.train.numSegs === 3.U) && io.train.seg2IsCond)
+  private val tStep         = Mux(tIsPureDirect, 4.U(MacroBtbConfWidth.W), 1.U(MacroBtbConfWidth.W))
+  private val tNextConfSum  = metaConf(tIdx)(tWay) +& tStep
+  private val tNextConf     = Mux(tNextConfSum >= maxConf, maxConf, tNextConfSum(MacroBtbConfWidth - 1, 0))
+
   when(doMispred) {
     when(mHitW0) {
-      metaValid(mIdx)(0) := false.B
-      metaConf(mIdx)(0)  := 0.U
+      metaBanned(mIdx)(0) := true.B
+      metaConf(mIdx)(0)   := 0.U
     }
     when(mHitW1) {
-      metaValid(mIdx)(1) := false.B
-      metaConf(mIdx)(1)  := 0.U
+      metaBanned(mIdx)(1) := true.B
+      metaConf(mIdx)(1)   := 0.U
     }
   }.elsewhen(doTrain) {
     metaValid(tIdx)(tWay)     := true.B
+    metaBanned(tIdx)(tWay)    := false.B
     metaTag(tIdx)(tWay)       := tTag
     metaChainHash(tIdx)(tWay) := wChainHash
-    metaConf(tIdx)(tWay)      := Mux(tChainSame, Mux(metaConf(tIdx)(tWay) === maxConf, maxConf, metaConf(tIdx)(tWay) + 1.U), 1.U)
+    metaConf(tIdx)(tWay)      := Mux(tChainSame, tNextConf, tStep)
     setPlru(tIdx)             := !tWay
   }
 

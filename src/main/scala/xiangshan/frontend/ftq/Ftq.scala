@@ -748,6 +748,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
   private val mcSeg0EndPos = RegInit(0.U(CfiPositionWidth.W))
   private val mcSeg1Pc     = RegInit(GuardedPcInit(0.U(GuardedVAddrBits.W)))
   private val mcSeg1EndPos = RegInit(0.U(CfiPositionWidth.W))
+  private val mcSeg1IsCond = RegInit(false.B)
   private val mcExpectedPc = RegInit(GuardedPcInit(0.U(GuardedVAddrBits.W)))
 
   private val c0Entry     = entryQueue(commitPtr(0).value)
@@ -755,13 +756,15 @@ class Ftq(implicit p: Parameters) extends FtqModule
   private val c0Off       = getFtqOffset(c0Entry.startPc.unGuard, c0Entry.endPosition)
   private val c0HasNext   = bpuPtr(0) > commitPtr(1)
   private val c0NextPc    = entryQueue(commitPtr(1).value).startPc
-  // Phase 4fix3: seg0 is fully predicted by S1/S2/S3 BPU (aBTB+uTAGE+TAGE+SC+Loop) with intact PHR/GHR;
-  // seg1/seg2 are statically fused without BPU GHR shifts, so strictly require unconditional direct JAL with
-  // zero conditional branches to guarantee 0.00% seg1/seg2 mispred and zero GHR/PHR history oscillation.
+  private val c0CondMask  = slotTrajQueue(commitPtr(0).value).condSlotMask
+  // Phase 4fix4: seg1/seg2 allow either (a) unconditional direct JAL with 0 cond branches (4-commit fast-track),
+  // or (b) pure single-cond taken branch (PopCount(condSlotMask) <= 1) with exact GHR sync in CommonHR+MiniTAGE
+  // and 15-commit saturated conf + sticky mispred ban in MacroBtb.
   private val c0Seg0Chainable = commit && (c0Entry.numSegs <= 1.U) && c0Entry.taken &&
     !c0Attr.isCall && !c0Attr.isReturn && !c0Attr.isIndirect && !perfQueue(commitPtr(0).value).mispredict
-  private val c0TailChainable = c0Seg0Chainable && c0Attr.isDirect && !c0Attr.isConditional &&
-    (slotTrajQueue(commitPtr(0).value).condSlotMask === 0.U)
+  private val c0TailDirect    = c0Seg0Chainable && c0Attr.isDirect && !c0Attr.isConditional && (c0CondMask === 0.U)
+  private val c0TailPureCond  = c0Seg0Chainable && c0Attr.isConditional && (PopCount(c0CondMask) <= 1.U)
+  private val c0TailChainable = c0TailDirect || c0TailPureCond
   private val c0ContOk  = c0Entry.startPc.unGuard === mcExpectedPc.unGuard
   private val c0IsSelf1 = c0Entry.startPc.unGuard === mcSeg0Pc.unGuard
   private val c0IsSelf2 = (c0Entry.startPc.unGuard === mcSeg1Pc.unGuard) || (c0Entry.startPc.unGuard === mcSeg0Pc.unGuard)
@@ -772,8 +775,10 @@ class Ftq(implicit p: Parameters) extends FtqModule
   io.toBpu.macroTrain.seg0EndPos  := mcSeg0EndPos
   io.toBpu.macroTrain.seg1Pc      := mcSeg1Pc
   io.toBpu.macroTrain.seg1EndPos  := mcSeg1EndPos
+  io.toBpu.macroTrain.seg1IsCond  := mcSeg1IsCond
   io.toBpu.macroTrain.seg2Pc      := c0Entry.startPc
   io.toBpu.macroTrain.seg2EndPos  := c0Entry.endPosition
+  io.toBpu.macroTrain.seg2IsCond  := false.B
   io.toBpu.macroTrain.finalTarget := c0NextPc
 
   when(commit) {
@@ -790,12 +795,15 @@ class Ftq(implicit p: Parameters) extends FtqModule
           mcLen        := 2.U
           mcSeg1Pc     := c0Entry.startPc
           mcSeg1EndPos := c0Entry.endPosition
+          mcSeg1IsCond := c0Attr.isConditional
           mcExpectedPc := c0NextPc
         }.elsewhen(c0TailChainable && c0ContOk && !c0IsSelf1 && (c0Off < 16.U)) {
           io.toBpu.macroTrain.valid       := true.B
           io.toBpu.macroTrain.numSegs     := 2.U
           io.toBpu.macroTrain.seg1Pc      := c0Entry.startPc
           io.toBpu.macroTrain.seg1EndPos  := c0Entry.endPosition
+          io.toBpu.macroTrain.seg1IsCond  := c0Attr.isConditional
+          io.toBpu.macroTrain.seg2IsCond  := false.B
           io.toBpu.macroTrain.finalTarget := c0NextPc
           mcLen                           := 0.U
         }.elsewhen(c0Off < 16.U) {
@@ -810,14 +818,18 @@ class Ftq(implicit p: Parameters) extends FtqModule
         when(c0TailChainable && c0ContOk && !c0IsSelf2 && (c0Off < 8.U)) {
           io.toBpu.macroTrain.valid       := true.B
           io.toBpu.macroTrain.numSegs     := 3.U
+          io.toBpu.macroTrain.seg1IsCond  := mcSeg1IsCond
           io.toBpu.macroTrain.seg2Pc      := c0Entry.startPc
           io.toBpu.macroTrain.seg2EndPos  := c0Entry.endPosition
+          io.toBpu.macroTrain.seg2IsCond  := c0Attr.isConditional
           io.toBpu.macroTrain.finalTarget := c0NextPc
           mcLen                           := 0.U
         }.otherwise {
           when(c0ContOk) {
             io.toBpu.macroTrain.valid       := true.B
             io.toBpu.macroTrain.numSegs     := 2.U
+            io.toBpu.macroTrain.seg1IsCond  := mcSeg1IsCond
+            io.toBpu.macroTrain.seg2IsCond  := false.B
             io.toBpu.macroTrain.finalTarget := c0Entry.startPc
           }
           when(c0Off < 16.U) {
@@ -834,6 +846,8 @@ class Ftq(implicit p: Parameters) extends FtqModule
       when((mcLen === 2.U) && c0ContOk) {
         io.toBpu.macroTrain.valid       := true.B
         io.toBpu.macroTrain.numSegs     := 2.U
+        io.toBpu.macroTrain.seg1IsCond  := mcSeg1IsCond
+        io.toBpu.macroTrain.seg2IsCond  := false.B
         io.toBpu.macroTrain.finalTarget := c0Entry.startPc
       }
       mcLen := 0.U

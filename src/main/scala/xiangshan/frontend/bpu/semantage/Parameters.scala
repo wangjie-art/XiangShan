@@ -26,7 +26,7 @@ case class SemantageParameters(
     MacroBtbSets:      Int = 64,
     MacroBtbWays:      Int = 2,
     MacroBtbTagBits:   Int = 14,
-    MacroBtbConfWidth: Int = 3,
+    MacroBtbConfWidth: Int = 4,
 
     // Phase 3: 2-Way Set-Associative S1 Single-Cycle Mini-TAGE (2 x 512 x 2-way x 28b = 7.000 KiB, 3.0 GHz clean)
     MtageBanks:       Int = 2,

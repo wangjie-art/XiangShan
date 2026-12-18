@@ -631,11 +631,12 @@ class Ifu(implicit p: Parameters) extends IfuModule
   frontendTrigger.io.frontendTrigger := io.frontendTrigger
   private val s2_alignTriggered = frontendTrigger.io.triggered
 
-  /* ** Phase 4fix3: Restore clean !s2_valid && !wbValidWire gate in ifuColdEmpty ** */
-  // Overlapping TC Fast Path F0->F1.5 with a stalled Cold S2 under ibufFull inflated tc_s1_hold (14.9%->18.1%)
-  // and icache_tcFastHold (21.6%->27.9%) and perturbed 470.lbm cadence (-5.8%).
-  private val ifuColdEmpty = !s0_valid && !s1_valid && !s2_valid &&
-    !s0_prevEndIsHalfRvi && !s1_prevEndHalfRviInfo.valid && !s2_prevEndIsHalfRviInfo.valid && !wbValidWire
+  /* ** Phase 4fix4: Zero-stall Cold-S2 overlap gated on pure-FF io.toIBuffer.ready (allowEnq) ** */
+  // When Cold S2 is draining THIS cycle (io.toIBuffer.ready === true), pre-warm TC F0 in parallel (recovers 410.bwaves +5%);
+  // when Cold S2 is stalled by ibufFull (!io.toIBuffer.ready), stay blocked (protects 470.lbm +6.2% & tc_s1_hold).
+  private val ifuColdEmpty = !s0_valid && !s1_valid && (!s2_valid || io.toIBuffer.ready) &&
+    !s0_prevEndIsHalfRvi && !s1_prevEndHalfRviInfo.valid && !s2_prevEndIsHalfRviInfo.valid &&
+    !s2_totalEndHalfRvi.valid && !s2_useUncacheFetch && !wbValidWire
   private val coldPipeEmpty = io.fromICache.mainPipeEmpty && ifuColdEmpty
 
   private val tcMissValidReg   = RegInit(false.B)
@@ -736,7 +737,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val tcPeek01SameBank = tcBankOf(tcPeek0.startVAddr.toUInt) === tcBankOf(tcPeek1.startVAddr.toUInt)
   private val tcShouldYieldToTwoFetch =
     (tcFastInFlightCnt === 0.U) && tcPeek01SameBank && !tcPeek01SamePc &&
-      io.fromICache.wayLookupCanTwoFetch && fromFtq.tcPeek.rawTwoFetchValid && (tcPeek0.endOffset < 16.U)
+      io.fromICache.wayLookupCanTwoFetch && fromFtq.tcPeek.rawTwoFetchValid
 
   private val tcFastS0MissBlocked = (tcFastInFlightCnt === 0.U) && tcMissValidReg && (tcPeek0.ftqIdx === tcMissFtqIdxReg)
   private val tcFastS0Blocked =
@@ -764,7 +765,8 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val tcFastS0PairAllowed = (tcFastS0Req0.numSegs <= 1.U) && (tcFastS0Req1.numSegs <= 1.U)
   tcFastS0Bank0      := tcBankOf(tcFastS0Req0.startVAddr.toUInt)
   tcFastS0Bank1      := tcBankOf(tcFastS0Req1.startVAddr.toUInt)
-  tcFastS0Fire0      := tcFastMode && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked
+  // Phase 4fix4: Under IBuffer backpressure (!s2_ready), allow at most 1 pre-warmed TC entry in flight (0-cycle wakeup, lower tc_s1_hold)
+  tcFastS0Fire0      := tcFastMode && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked && (s2_ready || (tcFastInFlightCnt === 0.U))
   tcFastS0Bank1Fire  := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && (tcFastS0Bank0 =/= tcFastS0Bank1)
   // Phase 3.6: Gate Same-PC 2x replay on s2_ready so IBuffer backpressure never inflates tc_s1_hold
   tcFastS0SamePcFire := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && tcFastS0SamePcAllowed && s2_ready

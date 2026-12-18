@@ -46,6 +46,7 @@ class S2Update(implicit p: Parameters) extends Update {
 
 class S3Update(implicit p: Parameters) extends Update {
   val firstTakenBranchOH: Vec[Bool] = Vec(NumBtbResultEntries, Bool())
+  val macroCondShift:     UInt      = UInt(2.W)
 }
 
 class CommonHRResolveMeta(implicit p: Parameters) extends CommonHRBundle {

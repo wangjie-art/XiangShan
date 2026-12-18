@@ -33,8 +33,9 @@ class SemantageS1MiniTage(implicit p: Parameters)
     val stageCtrl:      StageCtrl                  = Input(new StageCtrl)
     val startPc:        Pc                         = Input(Pc())
     val s1_startPc:     Pc                         = Input(Pc())
-    val s1_baseSlotMask: UInt                      = Input(UInt(MtageSlots.W))
-    val s1_baseDirMask: UInt                       = Input(UInt(MtageSlots.W))
+    val s1_baseSlotMask:   UInt                    = Input(UInt(MtageSlots.W))
+    val s1_baseDirMask:    UInt                    = Input(UInt(MtageSlots.W))
+    val s1_macroCondShift: UInt                    = Input(UInt(2.W))
     val s2_override:    Bool                       = Input(Bool())
     val s2_slotMask:    UInt                       = Input(UInt(MtageSlots.W))
     val s2_dirMask:     UInt                       = Input(UInt(MtageSlots.W))
@@ -149,8 +150,16 @@ class SemantageS1MiniTage(implicit p: Parameters)
   private val s3_startPcBit5 = RegEnable(s2_startPcBit5, false.B, s2_fire)
 
   private val s1_effPredDir  = (io.s1_predDir & io.s1_predConf) | (io.s1_baseDirMask & (~io.s1_predConf).asUInt)
-  private val s1_baseGhrPost = mtageGhrShiftBlock(s1_ghrPre, io.s1_baseSlotMask, io.s1_baseDirMask)
-  private val s1_ghrPost     = mtageGhrShiftBlock(s1_ghrPre, io.s1_baseSlotMask, s1_effPredDir)
+  private val s1_baseGhrRaw  = mtageGhrShiftBlock(s1_ghrPre, io.s1_baseSlotMask, io.s1_baseDirMask)
+  private val s1_baseGhrPost = MuxLookup(io.s1_macroCondShift, s1_baseGhrRaw)(Seq(
+    1.U -> Cat(s1_baseGhrRaw(MtageGhrT2Len - 2, 0), 1.U(1.W)),
+    2.U -> Cat(s1_baseGhrRaw(MtageGhrT2Len - 3, 0), 3.U(2.W))
+  ))
+  private val s1_ghrRaw      = mtageGhrShiftBlock(s1_ghrPre, io.s1_baseSlotMask, s1_effPredDir)
+  private val s1_ghrPost     = MuxLookup(io.s1_macroCondShift, s1_ghrRaw)(Seq(
+    1.U -> Cat(s1_ghrRaw(MtageGhrT2Len - 2, 0), 1.U(1.W)),
+    2.U -> Cat(s1_ghrRaw(MtageGhrT2Len - 3, 0), 3.U(2.W))
+  ))
   private val s2_ghrPost = mtageGhrShiftBlock(s2_ghrPre, io.s2_slotMask, io.s2_dirMask)
   private val s3_ghrPost = mtageGhrShiftBlock(s3_ghrPre, io.s3_slotMask, io.s3_dirMask)
 

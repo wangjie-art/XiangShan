@@ -424,6 +424,13 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
     !s1_prediction.attribute.isReturn && !s1_prediction.attribute.isCall &&
     (s1_prediction.cfiPosition === s1_macro.seg0EndPos) &&
     (s1_prediction.target.unGuard === s1_macro.seg1Pc.unGuard)
+  private val s1_macroCondShift = Mux(
+    s1_macroActive,
+    Cat(0.U(1.W), s1_macro.seg1IsCond) + Cat(0.U(1.W), (s1_macro.numSegs === 3.U) && s1_macro.seg2IsCond),
+    0.U(2.W)
+  )
+  private val s2_macroCondShift = RegEnable(s1_macroCondShift, 0.U(2.W), s1_fire)
+  private val s3_macroCondShift = RegEnable(Mux(s2_override, 0.U(2.W), s2_macroCondShift), 0.U(2.W), s2_fire)
   s1_nextFetchTarget := Mux(s1_macroActive, s1_macro.finalTarget, s1_prediction.target)
 
   private val s1_taken = s1_prediction.taken
@@ -665,8 +672,9 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   s1MiniTage.io.stageCtrl       := stageCtrl
   s1MiniTage.io.startPc         := s0_startPc.get.unGuard
   s1MiniTage.io.s1_startPc      := s1_startPc.get.unGuard
-  s1MiniTage.io.s1_baseSlotMask := s1_mtageBaseSlotMask
-  s1MiniTage.io.s1_baseDirMask  := s1_mtageBaseDirMask
+  s1MiniTage.io.s1_baseSlotMask   := s1_mtageBaseSlotMask
+  s1MiniTage.io.s1_baseDirMask    := s1_mtageBaseDirMask
+  s1MiniTage.io.s1_macroCondShift := s1_macroCondShift
   s1MiniTage.io.s2_override     := s2_override
   s1MiniTage.io.s2_slotMask     := s2_mtageSlotMaskW.asUInt
   s1MiniTage.io.s2_dirMask      := s2_mtageDirMaskW.asUInt
@@ -873,6 +881,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   commonHR.io.s3Update.startPc            := s3_startPc.get.unGuard
   commonHR.io.s3Update.prediction         := s3_prediction
   commonHR.io.s3Update.firstTakenBranchOH := s3_firstTakenBranchOH
+  commonHR.io.s3Update.macroCondShift     := Mux(s3_override, 0.U(2.W), s3_macroCondShift)
   commonHR.io.redirect.valid              := redirect.valid
   commonHR.io.redirect.cfiPc              := redirect.bits.cfiPc.unGuard
   commonHR.io.redirect.target             := redirect.bits.target.unGuard
