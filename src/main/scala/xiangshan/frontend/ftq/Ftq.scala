@@ -757,14 +757,11 @@ class Ftq(implicit p: Parameters) extends FtqModule
   private val c0HasNext   = bpuPtr(0) > commitPtr(1)
   private val c0NextPc    = entryQueue(commitPtr(1).value).startPc
   private val c0CondMask  = slotTrajQueue(commitPtr(0).value).condSlotMask
-  // Phase 4fix4: seg1/seg2 allow either (a) unconditional direct JAL with 0 cond branches (4-commit fast-track),
-  // or (b) pure single-cond taken branch (PopCount(condSlotMask) <= 1) with exact GHR sync in CommonHR+MiniTAGE
-  // and 15-commit saturated conf + sticky mispred ban in MacroBtb.
+  // Phase 4fix5: Restrict seg1/seg2 to pure unconditional direct JAL (0 cond branches) until Phr.scala
+  // path-history sync is added, preventing PHR desync in TAGE/uTAGE/ITTAGE while keeping sticky ban in MacroBtb.
   private val c0Seg0Chainable = commit && (c0Entry.numSegs <= 1.U) && c0Entry.taken &&
     !c0Attr.isCall && !c0Attr.isReturn && !c0Attr.isIndirect && !perfQueue(commitPtr(0).value).mispredict
-  private val c0TailDirect    = c0Seg0Chainable && c0Attr.isDirect && !c0Attr.isConditional && (c0CondMask === 0.U)
-  private val c0TailPureCond  = c0Seg0Chainable && c0Attr.isConditional && (PopCount(c0CondMask) <= 1.U)
-  private val c0TailChainable = c0TailDirect || c0TailPureCond
+  private val c0TailChainable = c0Seg0Chainable && c0Attr.isDirect && !c0Attr.isConditional && (c0CondMask === 0.U)
   private val c0ContOk  = c0Entry.startPc.unGuard === mcExpectedPc.unGuard
   private val c0IsSelf1 = c0Entry.startPc.unGuard === mcSeg0Pc.unGuard
   private val c0IsSelf2 = (c0Entry.startPc.unGuard === mcSeg1Pc.unGuard) || (c0Entry.startPc.unGuard === mcSeg0Pc.unGuard)

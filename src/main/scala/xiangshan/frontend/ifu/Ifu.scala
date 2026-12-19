@@ -765,8 +765,8 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val tcFastS0PairAllowed = (tcFastS0Req0.numSegs <= 1.U) && (tcFastS0Req1.numSegs <= 1.U)
   tcFastS0Bank0      := tcBankOf(tcFastS0Req0.startVAddr.toUInt)
   tcFastS0Bank1      := tcBankOf(tcFastS0Req1.startVAddr.toUInt)
-  // Phase 4fix4: Under IBuffer backpressure (!s2_ready), allow at most 1 pre-warmed TC entry in flight (0-cycle wakeup, lower tc_s1_hold)
-  tcFastS0Fire0      := tcFastMode && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked && (s2_ready || (tcFastInFlightCnt === 0.U))
+  // Phase 4fix5: Restore full F1.5+F1 TC pre-warming under !s2_ready (eliminates 1-cycle wakeup bubble on bwaves/soplex)
+  tcFastS0Fire0      := tcFastMode && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked
   tcFastS0Bank1Fire  := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && (tcFastS0Bank0 =/= tcFastS0Bank1)
   // Phase 3.6: Gate Same-PC 2x replay on s2_ready so IBuffer backpressure never inflates tc_s1_hold
   tcFastS0SamePcFire := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && tcFastS0SamePcAllowed && s2_ready

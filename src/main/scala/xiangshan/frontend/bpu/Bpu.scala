@@ -377,12 +377,9 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   }
 
   private val s1_abtbTakenMask = VecInit(abtb.io.result.entries.zipWithIndex.map { case (pred, i) =>
-    val isJump   = pred.bits.attribute.isDirect || pred.bits.attribute.isIndirect
-    val isCond   = pred.bits.attribute.isConditional
-    val slot6    = posToMtageSlot(pred.bits.cfiPosition)
-    val mtageDir  = s1MiniTage.io.s1_predDir(slot6)
-    val mtageConf = s1MiniTage.io.s1_mtageHit && s1MiniTage.io.s1_predStrong(slot6)
-    val condDir   = Mux(s1_utageHitMask(i), s1_utageTakenMask(i), Mux(mtageConf, mtageDir, pred.bits.taken))
+    val isJump = pred.bits.attribute.isDirect || pred.bits.attribute.isIndirect
+    val isCond = pred.bits.attribute.isConditional
+    // Phase 4fix5: Keep aBTB's exact per-branch bimodal + uTAGE (remove coarse 6-slot s1MiniTage override that inflated S1 Abtb mispred)
     XSPerfAccumulate(
       s"abtb_attribute_mismatch_takenCtr${i}",
       pred.valid && isJump && !pred.bits.taken
@@ -392,7 +389,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
       pred.valid && !isCond && s1_utageHitMask(i)
     )
     pred.valid && (
-      isJump || (isCond && condDir)
+      isJump || (isCond && Mux(s1_utageHitMask(i), s1_utageTakenMask(i), pred.bits.taken))
     )
   })
 

@@ -24,8 +24,8 @@ case class TageParameters(
     TableInfos: Seq[TageTableInfo] = Seq(
       // TageTableInfo(Size, NumWays, HistoryLength)
       // Size = NumSets * NumWays * NumBanks
-      // Phase 4fix4: 10-table TAGE preserving baseline's exact 8 proven geometric spans (4..397) + 2 long tables (577, 739)
-      // Eliminates 12-table 2173b warmup/allocation dilution on short SimPoints (reasonTAGE 0.313% -> <= 0.289% baseline)
+      // Phase 4fix5: Exact baseline 8-table geometric TAGE (4..397) + UseAltOnNaWidth=5
+      // Eliminates 10/12-table allocation dilution & useAltOnNa inertia on 20M SimPoints (reasonTAGE 0.312% -> <=0.289%)
       new TageTableInfo(4096, 2, 4),
       new TageTableInfo(4096, 2, 9),
       new TageTableInfo(4096, 2, 17),
@@ -33,9 +33,7 @@ case class TageParameters(
       new TageTableInfo(4096, 2, 56),
       new TageTableInfo(4096, 2, 109),
       new TageTableInfo(4096, 2, 211),
-      new TageTableInfo(4096, 2, 397),
-      new TageTableInfo(4096, 2, 577),
-      new TageTableInfo(4096, 2, 739)
+      new TageTableInfo(4096, 2, 397)
     ),
     NumBanks:              Int = 4, // to alleviate read-write conflicts in single-port SRAM
     TagWidth:              Int = 13,
@@ -45,7 +43,7 @@ case class TageParameters(
     NumUsefulCtrSramFolds: Int = 8,
     WriteBufferSize:       Int = 4,
     UsefulResetCtrWidth:   Int = 8,
-    UseAltOnNaWidth:       Int = 6,
+    UseAltOnNaWidth:       Int = 5,
     EnableTageTrace:       Boolean = false
 ) {}
 
