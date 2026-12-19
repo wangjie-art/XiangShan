@@ -57,6 +57,7 @@ class SemantageLoop(implicit p: Parameters)
 
   private val setBits = log2Ceil(LoopSets) // 4 bits for 16 sets
   private val maxConf = ((1 << LoopConfWidth) - 1).U(LoopConfWidth.W)
+  private val armConf = 9.U(LoopConfWidth.W) // 3 consecutive stable trip counts arm override
   private val maxAge  = ((1 << LoopAgeWidth) - 1).U(LoopAgeWidth.W)
 
   private val table = RegInit(
@@ -123,7 +124,7 @@ class SemantageLoop(implicit p: Parameters)
     val predTaken   = Mux(isExitIter, !entry.dir, entry.dir)
 
     s1_hitVec(i)  := hit
-    s1_ovrVec(i)  := hit && entry.specValid && (entry.conf === maxConf) && (entry.pastIter > 1.U)
+    s1_ovrVec(i)  := hit && entry.specValid && (entry.conf >= armConf) && (entry.pastIter > 1.U)
     s1_predVec(i) := predTaken
     s1_wayVec(i)  := selWay
     s1_setVec(i)  := selSet
@@ -174,7 +175,7 @@ class SemantageLoop(implicit p: Parameters)
     0.U
   )
   private val s2_lockNow = !s2_selEntry.specValid && !s2_obsContinuing &&
-    (s2_selEntry.conf === maxConf) && (s2_rawNext === s2_selEntry.pastIter)
+    (s2_selEntry.conf >= armConf) && (s2_rawNext === s2_selEntry.pastIter)
 
   s2_willIncSpec  := s2_hasLoopHit && (s2_selEntry.pastIter > 1.U)
   s2_incWay       := s2_selWay
@@ -194,10 +195,15 @@ class SemantageLoop(implicit p: Parameters)
   private val t0_fire     = io.stageCtrl.t0_fire && io.enable
   private val t0_branches = io.train.branches
   private val t0_condMask = VecInit(t0_branches.map(b => b.valid && b.bits.attribute.isConditional))
+  private val t0_backCondMask = VecInit(t0_branches.map { b =>
+    val cfiPc = getCfiPcFromPosition(io.train.startPc, b.bits.cfiPosition).toUInt
+    b.valid && b.bits.attribute.isConditional && (b.bits.target.toUInt < cfiPc)
+  })
 
-  // Process first conditional branch in the resolved block (inner-loop backward branch hot path)
-  private val t0_hasCond = t0_condMask.asUInt.orR
-  private val t0_selOH   = PriorityEncoderOH(t0_condMask)
+  // Prioritize backward loop-back conditional branch in the resolved block over leading guard branches
+  private val t0_hasCond     = t0_condMask.asUInt.orR
+  private val t0_hasBackCond = t0_backCondMask.asUInt.orR
+  private val t0_selOH       = Mux(t0_hasBackCond, PriorityEncoderOH(t0_backCondMask), PriorityEncoderOH(t0_condMask))
   private val t0_br      = Mux1H(t0_selOH, t0_branches)
   private val t0_cfiPc   = getCfiPcFromPosition(io.train.startPc, t0_br.bits.cfiPosition).toUInt
   private val t0_tag     = loopTag(t0_cfiPc)
@@ -295,11 +301,13 @@ class SemantageLoop(implicit p: Parameters)
     }
   }
 
-  // Highest-priority redirect invalidation: clear speculative state on any redirect (last-connect wins)
+  // Selective redirect invalidation: only invalidate mid-iteration loops (specIter != 0), preserving idle armed loops
   when(io.redirectValid) {
     for (w <- 0 until LoopWays; s <- 0 until LoopSets) {
-      table(w)(s).specValid := false.B
-      table(w)(s).specIter  := 0.U
+      when(table(w)(s).specIter =/= 0.U) {
+        table(w)(s).specValid := false.B
+        table(w)(s).specIter  := 0.U
+      }
     }
   }
 

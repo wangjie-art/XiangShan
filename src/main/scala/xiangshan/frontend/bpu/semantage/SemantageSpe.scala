@@ -20,11 +20,18 @@ import xiangshan.frontend.bpu.StageCtrl
 import xiangshan.frontend.bpu.tage.{TakenCounter => TageTakenCounter}
 
 class SemantageBrOpEntry(tagBits: Int) extends Bundle {
-  val valid:     Bool = Bool()
-  val tag:       UInt = UInt(tagBits.W)
-  val rs1:       UInt = UInt(5.W)
-  val rs2:       UInt = UInt(5.W)
-  val rs2IsZero: Bool = Bool()
+  val valid:      Bool = Bool()
+  val tag:        UInt = UInt(tagBits.W)
+  val rs1:        UInt = UInt(5.W)
+  val rs2:        UInt = UInt(5.W)
+  val rs2IsZero:  Bool = Bool()
+  // Intra-block static producer lineage (eliminates 10..30-cycle decoupled BPU-to-IFU PPU lag)
+  val hasIntra1:  Bool = Bool()
+  val intraSlt1:  Bool = Bool()
+  val intraProd1: UInt = UInt(16.W)
+  val hasIntra2:  Bool = Bool()
+  val intraSlt2:  Bool = Bool()
+  val intraProd2: UInt = UInt(16.W)
 }
 
 class SemantageGehlEntry(ctrWidth: Int) extends Bundle {
@@ -344,6 +351,11 @@ class SemantageSpe(implicit p: Parameters)
   private def getBrOpTag(pc: UInt): UInt =
     pc(BrOpCacheTagBits + 5, 6) ^ pc(BrOpCacheTagBits + 11, 12)
 
+  // Write conditional branch operand + intra-block producer lineage metadata from cold IFU Block 0 into BrOpCache
+  private val ifuBlock0Start = io.fromIfu.blockStart(0).toUInt
+  private val brOpWriteMask  = WireInit(VecInit.fill(BrOpCacheWays)(false.B))
+  private val brOpWriteData  = WireInit(VecInit.fill(BrOpCacheWays)(0.U.asTypeOf(new SemantageBrOpEntry(BrOpCacheTagBits))))
+
   when(io.redirect.valid && io.enable) {
     rvSltMask   := io.redirect.bits.meta.spe.rvSltMask
     regProd(10) := io.redirect.bits.meta.spe.a0Lineage
@@ -379,9 +391,11 @@ class SemantageSpe(implicit p: Parameters)
     regProd(0) := 0.U
     rvSltMask  := Cat(nextSlt.reverse)
   }.elsewhen(io.fromIfu.fire && io.enable) {
-    // Cold-Path IFU Expanded RVI Instruction Stream Provenance Propagation
-    var nextProd    = WireDefault(regProd)
-    val nextSltBits = WireDefault(VecInit(rvSltMask.asBools))
+    // Cold-Path IFU Expanded RVI Instruction Stream Provenance Propagation + Intra-Block Snapshot
+    var nextProd     = WireDefault(regProd)
+    var intraWritten = 0.U(32.W)
+    var intraSlt     = 0.U(32.W)
+    val nextSltBits  = WireDefault(VecInit(rvSltMask.asBools))
     for (k <- 0 until IBufferEnqueueWidth.min(12)) {
       val lane   = io.fromIfu.lanes(k)
       val inst   = lane.instr
@@ -390,6 +404,27 @@ class SemantageSpe(implicit p: Parameters)
       val funct3 = inst(14, 12)
       val rs1    = inst(19, 15)
       val rs2    = inst(24, 20)
+
+      val isCond = !io.fromIfu.tcHit && io.fromIfu.blockValid(0) && lane.valid && (opcode === "b1100011".U)
+      val cfiPos = getAlignedPosition(
+        io.fromIfu.blockStart(0),
+        ((lane.pc.toUInt - ifuBlock0Start) >> 1)(FetchBlockInstOffsetWidth - 1, 0)
+      )._1
+      val way = getWayIdx(cfiPos)
+      when(isCond) {
+        brOpWriteMask(way)            := true.B
+        brOpWriteData(way).valid      := true.B
+        brOpWriteData(way).tag        := getBrOpTag(ifuBlock0Start)
+        brOpWriteData(way).rs1        := rs1
+        brOpWriteData(way).rs2        := rs2
+        brOpWriteData(way).rs2IsZero  := rs2 === 0.U
+        brOpWriteData(way).hasIntra1  := (rs1 =/= 0.U) && intraWritten(rs1)
+        brOpWriteData(way).intraSlt1  := intraSlt(rs1)
+        brOpWriteData(way).intraProd1 := nextProd(rs1)
+        brOpWriteData(way).hasIntra2  := (rs2 =/= 0.U) && intraWritten(rs2)
+        brOpWriteData(way).intraSlt2  := intraSlt(rs2)
+        brOpWriteData(way).intraProd2 := nextProd(rs2)
+      }
 
       val isLoad   = opcode === "b0000011".U
       val isOpImm  = opcode === "b0010011".U || opcode === "b0011011".U
@@ -466,35 +501,39 @@ class SemantageSpe(implicit p: Parameters)
       when(lane.valid && lane.attribute.hasPop && !lane.attribute.hasPush) {
         nextSltBits(10) := false.B
       }
-      nextProd = updated
+      val rdOH = UIntToOH(rd, 32)
+      intraWritten = Mux(writesRd, intraWritten | rdOH, intraWritten)
+      intraSlt     = Mux(writesRd, Mux(isSlt, intraSlt | rdOH, intraSlt & (~rdOH).asUInt), intraSlt)
+      nextProd     = updated
+    }
+    for (k <- 12 until IBufferEnqueueWidth.min(16)) {
+      val lane   = io.fromIfu.lanes(k)
+      val rs1    = lane.instr(19, 15)
+      val rs2    = lane.instr(24, 20)
+      val isCond = !io.fromIfu.tcHit && io.fromIfu.blockValid(0) && lane.valid && (lane.instr(6, 0) === "b1100011".U)
+      val cfiPos = getAlignedPosition(
+        io.fromIfu.blockStart(0),
+        ((lane.pc.toUInt - ifuBlock0Start) >> 1)(FetchBlockInstOffsetWidth - 1, 0)
+      )._1
+      val way = getWayIdx(cfiPos)
+      when(isCond) {
+        brOpWriteMask(way)            := true.B
+        brOpWriteData(way).valid      := true.B
+        brOpWriteData(way).tag        := getBrOpTag(ifuBlock0Start)
+        brOpWriteData(way).rs1        := rs1
+        brOpWriteData(way).rs2        := rs2
+        brOpWriteData(way).rs2IsZero  := rs2 === 0.U
+        brOpWriteData(way).hasIntra1  := (rs1 =/= 0.U) && intraWritten(rs1)
+        brOpWriteData(way).intraSlt1  := intraSlt(rs1)
+        brOpWriteData(way).intraProd1 := nextProd(rs1)
+        brOpWriteData(way).hasIntra2  := (rs2 =/= 0.U) && intraWritten(rs2)
+        brOpWriteData(way).intraSlt2  := intraSlt(rs2)
+        brOpWriteData(way).intraProd2 := nextProd(rs2)
+      }
     }
     regProd    := nextProd
     regProd(0) := 0.U
     rvSltMask  := Cat(nextSltBits.reverse)
-  }
-
-  // Write conditional branch operand metadata from cold IFU Block 0 into BrOpCache
-  private val ifuBlock0Start = io.fromIfu.blockStart(0).toUInt
-  private val brOpWriteMask  = WireInit(VecInit.fill(BrOpCacheWays)(false.B))
-  private val brOpWriteData  = WireInit(VecInit.fill(BrOpCacheWays)(0.U.asTypeOf(new SemantageBrOpEntry(BrOpCacheTagBits))))
-
-  for (k <- 0 until IBufferEnqueueWidth.min(16)) {
-    val lane   = io.fromIfu.lanes(k)
-    val isCond = io.fromIfu.fire && !io.fromIfu.tcHit && io.fromIfu.blockValid(0) && lane.valid &&
-      (lane.instr(6, 0) === "b1100011".U)
-    val cfiPos = getAlignedPosition(
-      io.fromIfu.blockStart(0),
-      ((lane.pc.toUInt - ifuBlock0Start) >> 1)(FetchBlockInstOffsetWidth - 1, 0)
-    )._1
-    val way = getWayIdx(cfiPos)
-    when(isCond) {
-      brOpWriteMask(way)           := true.B
-      brOpWriteData(way).valid     := true.B
-      brOpWriteData(way).tag       := getBrOpTag(ifuBlock0Start)
-      brOpWriteData(way).rs1       := lane.instr(19, 15)
-      brOpWriteData(way).rs2       := lane.instr(24, 20)
-      brOpWriteData(way).rs2IsZero := lane.instr(24, 20) === 0.U
-    }
   }
 
   brOpCache.io.w.apply(
@@ -593,9 +632,12 @@ class SemantageSpe(implicit p: Parameters)
     val rs1      = Mux(hit, op.rs1, 0.U)
     val rs2      = Mux(hit, op.rs2, 0.U)
     val cmpZero  = Mux(hit, op.rs2IsZero || (rs2 === 0.U), false.B)
-    val p1       = regProd(rs1)
-    val p2       = regProd(rs2)
-    val sltSrc   = hit && (rvSltMask(rs1) || (!cmpZero && rvSltMask(rs2)))
+    // Prefer zero-lag intra-block static producer lineage when rs1/rs2 was produced in this block
+    val p1       = Mux(hit && op.hasIntra1, op.intraProd1, regProd(rs1))
+    val p2       = Mux(hit && op.hasIntra2, op.intraProd2, regProd(rs2))
+    val slt1     = Mux(hit && op.hasIntra1, op.intraSlt1, rvSltMask(rs1))
+    val slt2     = Mux(hit && op.hasIntra2, op.intraSlt2, rvSltMask(rs2))
+    val sltSrc   = hit && (slt1 || (!cmpZero && slt2))
     val spRel    = hit && (rs1 === 2.U || rs1 === 8.U || p1(12, 11) === 1.U)
     val argSrc   = hit && ((rs1 >= 10.U && rs1 <= 17.U) || (!cmpZero && rs2 >= 10.U && rs2 <= 17.U))
     val retDep   = hit && (rs1 === 10.U || p1(13) || (!cmpZero && p2(13)))

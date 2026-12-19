@@ -53,7 +53,7 @@ case class SemantageParameters(
     TcSpeSumWidth: Int = 66,
 
     // SPE v2 (Path B PPU + Unified NOS RAS-32/CRCU v2 + IFFU + TC-512 Hot-Path Closed-Loop)
-    BrOpCacheSets:    Int = 128,
+    BrOpCacheSets:    Int = 256,
     BrOpCacheWays:    Int = 8,
     BrOpCacheTagBits: Int = 11,
     GehlSets:         Int = 128,
