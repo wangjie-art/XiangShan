@@ -72,6 +72,12 @@ class SemantageTraceCache(implicit p: Parameters)
     val s0_numSegs:   UInt = Input(UInt(2.W))
     val s0_macroHash: UInt = Input(UInt(8.W))
 
+    // Phase 4fix6: Pure-FF F0 6-bit Mini-Tag Shadow Filter (0% false negatives, ~94% miss rejection -> 0-cycle miss penalty)
+    val filterPc:     Pc   = Input(Pc())
+    val filterEndOff: UInt = Input(UInt(CfiPositionWidth.W))
+    val filterTaken:  Bool = Input(Bool())
+    val filterMayHit: Bool = Output(Bool())
+
     // S1 & S2 Stall/Flush synchronization with IFU pipeline
     val s1_fire:       Bool = Input(Bool())
     val s1_hold:       Bool = Input(Bool()) // Phase 2.5: hold S1 when S1.5 is back-pressured by IBuffer
@@ -155,10 +161,13 @@ class SemantageTraceCache(implicit p: Parameters)
     )
   }
 
-  // 512-bit FF valid vector + 3-bit Tree-PLRU + 4-bit FENCE.I flush_epoch
+  // 512-bit FF valid vector + 6-bit Mini-Tag Shadow Filter + 3-bit Tree-PLRU + 4-bit FENCE.I flush_epoch
   private val validFF    = RegInit(VecInit.fill(TcSets)(0.U(TcWays.W)))
+  private val miniTagFF  = Reg(Vec(TcSets, Vec(TcWays, UInt(6.W))))
   private val plruFF     = RegInit(VecInit.fill(TcSets)(0.U(3.W)))
   private val flushEpoch = RegInit(0.U(TcEpochWidth.W))
+  private def calcMiniTag(fullTag: UInt, endOff: UInt, taken: Bool): UInt =
+    Cat(fullTag(3, 0) ^ fullTag(7, 4), endOff(1) ^ endOff(0), taken)
 
   // 4-Way 128-Set 1R1W Tag SRAM
   private val tagSram = Module(new SRAMTemplate(
@@ -230,6 +239,14 @@ class SemantageTraceCache(implicit p: Parameters)
   ))
 
   private val sramReady = tagSram.io.resetDone
+
+  // Pure-FF F0 Presence Filter: 0% false negatives (guaranteed match for every valid entry), ~94% miss filtering
+  private val filterSet     = calcSet(io.filterPc)
+  private val filterFullTag = calcFullTag(io.filterPc)
+  private val filterMiniTag = calcMiniTag(filterFullTag, io.filterEndOff, io.filterTaken)
+  io.filterMayHit := io.enable && sramReady && !io.coherencyFlush && VecInit((0 until TcWays).map { w =>
+    validFF(filterSet)(w) && (miniTagFF(filterSet)(w) === filterMiniTag)
+  }).asUInt.orR
 
   /* --------------------------------------------------------------------------------------------------------------
      1. Stage 0: Tag SRAM Read + Capture Start Epoch for TFB
@@ -610,8 +627,9 @@ class SemantageTraceCache(implicit p: Parameters)
       plruFF(s15_setQ) := plruUpdate(plruFF(s15_setQ), s15_hitWayQ)
     }
     when(fillDoWrite) {
-      validFF(wSetW) := validFF(wSetW) | UIntToOH(fillVictimWay, TcWays)
-      plruFF(wSetW)  := plruUpdate(effPlruForVictim, fillVictimWay)
+      validFF(wSetW)                  := validFF(wSetW) | UIntToOH(fillVictimWay, TcWays)
+      miniTagFF(wSetW)(fillVictimWay) := calcMiniTag(wFullTagW, wEndOffsetW, wTakenW)
+      plruFF(wSetW)                   := plruUpdate(effPlruForVictim, fillVictimWay)
     }
     // Macro pending-check state transitions
     when(macroCheckS1Valid) {

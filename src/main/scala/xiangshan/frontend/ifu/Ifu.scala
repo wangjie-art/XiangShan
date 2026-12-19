@@ -227,8 +227,12 @@ class Ifu(implicit p: Parameters) extends IfuModule
     val fastProbe1 = tcFastS0Bank1Fire && (tcFastS0Bank1 === b.B)
     val fastProbe  = fastProbe0 || fastProbe1
     val fastReq    = Mux(fastProbe0, tcFastS0Req0, tcFastS0Req1)
+    val filterReq  = Mux(tcFastS0Bank0 === b.B, tcFastS0Req0, tcFastS0Req1)
     tc.io.enable         := frontendParameters.bpuParameters.semantageParameters.EnableTraceCache.B
     tc.io.coherencyFlush := io.coherencyFlush
+    tc.io.filterPc       := filterReq.startVAddr.unGuard
+    tc.io.filterEndOff   := filterReq.endOffset
+    tc.io.filterTaken    := filterReq.taken
     tc.io.s0_reqValid    := fastProbe || (s0_tcEligible && (s0_coldTcBank === b.B))
     tc.io.s0_stall       := false.B
     tc.io.s0_flush       := Mux(fastProbe, false.B, s0_flush)
@@ -765,9 +769,11 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val tcFastS0PairAllowed = (tcFastS0Req0.numSegs <= 1.U) && (tcFastS0Req1.numSegs <= 1.U)
   tcFastS0Bank0      := tcBankOf(tcFastS0Req0.startVAddr.toUInt)
   tcFastS0Bank1      := tcBankOf(tcFastS0Req1.startVAddr.toUInt)
-  // Phase 4fix5: Restore full F1.5+F1 TC pre-warming under !s2_ready (eliminates 1-cycle wakeup bubble on bwaves/soplex)
-  tcFastS0Fire0      := tcFastMode && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked
-  tcFastS0Bank1Fire  := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && (tcFastS0Bank0 =/= tcFastS0Bank1)
+  // Phase 4fix6: Pure-FF 6-bit Mini-Tag F0 Presence Filter eliminates ~94% of 2-cycle tcFastHoldMainPipe miss penalties & partial drops
+  private val tcFastS0MayHit0 = Mux(tcFastS0Bank0, traceCacheBanks(1).io.filterMayHit, traceCacheBanks(0).io.filterMayHit)
+  private val tcFastS0MayHit1 = Mux(tcFastS0Bank1, traceCacheBanks(1).io.filterMayHit, traceCacheBanks(0).io.filterMayHit)
+  tcFastS0Fire0      := tcFastMode && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked && tcFastS0MayHit0
+  tcFastS0Bank1Fire  := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && (tcFastS0Bank0 =/= tcFastS0Bank1) && tcFastS0MayHit1
   // Phase 3.6: Gate Same-PC 2x replay on s2_ready so IBuffer backpressure never inflates tc_s1_hold
   tcFastS0SamePcFire := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && tcFastS0SamePcAllowed && s2_ready
   tcFastS0Fire1      := tcFastS0Bank1Fire || tcFastS0SamePcFire

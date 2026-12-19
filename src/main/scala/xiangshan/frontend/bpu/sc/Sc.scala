@@ -232,11 +232,11 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val s2_globalPercsum = VecInit(s1_globalPercsum.map(RegEnable(_, s1_fire)))
 
   // Fuse unbiased SEMANTAGE SPE (PPU + NOS CRCU v2 + IFFU) semantic perception sum into SC S2->S3 fusion tree
-  // Phase 3.5: Deadzoned 0.25x tie-breaker (|s| < 16 => 0, clamp [-24, +23]) so SPE never distorts native SC threshold calibration
+  // Phase 4fix6: 0.50x light-deadzoned tie-breaker (|s| < 8 => 0, clamp [-48, +47]) to widen S3 SC win over baseline
   private val s2_speScaledPercsum = VecInit(io.fromSpePercsum.map { s =>
-    val weak    = (s > -16.S) && (s < 16.S)
-    val shifted = (s >> 2).asSInt
-    val clamped = Mux(shifted > 23.S, 23.S(9.W), Mux(shifted < -24.S, -24.S(9.W), shifted(8, 0).asSInt))
+    val weak    = (s > -8.S) && (s < 8.S)
+    val shifted = (s >> 1).asSInt
+    val clamped = Mux(shifted > 47.S, 47.S(9.W), Mux(shifted < -48.S, -48.S(9.W), shifted(8, 0).asSInt))
     Mux(weak, 0.S(9.W), clamped)
   })
   private val s2_mergePercsum     = Seq(s2_pathPercsum, s2_globalPercsum, s2_bwPercsum, s2_imliPercsum, s2_speScaledPercsum)
