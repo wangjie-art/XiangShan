@@ -14,8 +14,8 @@ case class SemantageParameters(
     EnableShadowPrefetcher:   Boolean = true,
     EnableMultiExitUftb:      Boolean = true,
     EnableFtqPartialRollback: Boolean = true,
-    EnableS1MiniTage:         Boolean = true,
-    EnableAsbAheadCtrl:       Boolean = true,
+    EnableS1MiniTage:         Boolean = false,
+    EnableAsbAheadCtrl:       Boolean = false,
     EnableTraceCache:         Boolean = true,
     EnableTcTrueBypass:       Boolean = true,
     EnableWayLookupBypass:    Boolean = false, // Phase 2.5: disabled for 3.0 GHz STA (eliminates Meta/ITLB->DataSRAM comb path)

@@ -44,10 +44,8 @@ import xiangshan.frontend.bpu.ras.Ras
 import xiangshan.frontend.bpu.sc.Sc
 import xiangshan.frontend.bpu.semantage.HasSemantageParameters
 import xiangshan.frontend.bpu.semantage.IfuToBpuSpeIO
-import xiangshan.frontend.bpu.semantage.SemantageAsbCtrl
 import xiangshan.frontend.bpu.semantage.SemantageLoop
 import xiangshan.frontend.bpu.semantage.SemantageMacroBtb
-import xiangshan.frontend.bpu.semantage.SemantageS1MiniTage
 import xiangshan.frontend.bpu.semantage.SemantageSpe
 import xiangshan.frontend.bpu.tage.Tage
 import xiangshan.frontend.bpu.ubtb.MicroBtb
@@ -80,8 +78,6 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private val uras          = Module(new MicroRas)
   private val semantageSpe  = Module(new SemantageSpe)
   private val semantageLoop = Module(new SemantageLoop)
-  private val s1MiniTage    = Module(new SemantageS1MiniTage)
-  private val asbCtrl       = Module(new SemantageAsbCtrl)
   private val macroBtb      = Module(new SemantageMacroBtb)
 
   private def predictors: Seq[BasePredictor] = Seq(
@@ -316,7 +312,6 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   when(
     predictors.map(_.io.sramResetDone).reduce(_ && _) &&
       semantageSpe.io.sramResetDone &&
-      s1MiniTage.io.sramResetDone &&
       macroBtb.io.sramResetDone
   ) {
     sramResetDone := true.B
@@ -341,12 +336,10 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   // s0_stall should be exclusive with any other PC source
   s0_stall := !(s1_valid || s2_override || s3_override || redirect.valid)
 
-  // Parallel S1 Mini-TAGE <-> MicroBtb / AheadBtb dynamic 6-slot direction wiring & Predecode False-Hit repair
-  private def posToMtageSlot(pos: UInt): UInt = s1MiniTage.cfiPosToSlot6(pos)
-
-  ubtb.io.s1MtageHit     := s1MiniTage.io.s1_mtageHit
-  ubtb.io.s1MtageConf    := s1MiniTage.io.s1_predConf
-  ubtb.io.s1MtageDir     := s1MiniTage.io.s1_predDir
+  // Phase 4fix6c: Tie off removed S1 Mini-TAGE ports on MicroBtb; keep Predecode False-Hit repair
+  ubtb.io.s1MtageHit     := false.B
+  ubtb.io.s1MtageConf    := 0.U
+  ubtb.io.s1MtageDir     := 0.U
   ubtb.io.predecFalseHit := io.fromFtq.predecFalseHit
 
   private val s1_ubtbPrediction = Wire(new Prediction)
@@ -364,17 +357,6 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private val s1_abtbPosition   = VecInit(s1_abtbPrediction.map(_.cfiPosition))
   private val s1_utageHitMask   = utage.io.prediction.hitVec
   private val s1_utageTakenMask = utage.io.prediction.takenVec
-
-  private val s1_abtbCondSlotMaskW = WireInit(VecInit.fill(MtageSlots)(false.B))
-  private val s1_abtbCondBaseDirW  = WireInit(VecInit.fill(MtageSlots)(false.B))
-  for (i <- 0 until NumAheadBtbPredictionEntries) {
-    val e = abtb.io.result.entries(i)
-    when(e.valid && e.bits.attribute.isConditional) {
-      val s = posToMtageSlot(e.bits.cfiPosition)
-      s1_abtbCondSlotMaskW(s) := true.B
-      s1_abtbCondBaseDirW(s)  := Mux(s1_utageHitMask(i), s1_utageTakenMask(i), e.bits.taken)
-    }
-  }
 
   private val s1_abtbTakenMask = VecInit(abtb.io.result.entries.zipWithIndex.map { case (pred, i) =>
     val isJump = pred.bits.attribute.isDirect || pred.bits.attribute.isIndirect
@@ -397,9 +379,6 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private val s1_abtbFirstTakenBrOH = s1_compareMatrix.getLeastElementOH(s1_abtbTakenMask)
   private val s1_abtbFirstTakenBr   = Mux1H(s1_abtbFirstTakenBrOH, s1_abtbPrediction)
   private val s1_abtbValid          = abtb.io.result.entries.map(_.valid).reduce(_ || _)
-
-  private val s1_mtageBaseSlotMask = Mux(s1_abtbValid, s1_abtbCondSlotMaskW.asUInt, ubtb.io.s1BaseSlotMask)
-  private val s1_mtageBaseDirMask  = Mux(s1_abtbValid, s1_abtbCondBaseDirW.asUInt, ubtb.io.s1BaseDirMask)
 
   private val s1_abtbResult = Wire(new Prediction)
   s1_abtbResult       := s1_abtbFirstTakenBr
@@ -526,14 +505,12 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
     )
   }
 
-  /* *** s3 prediction selection (SEMANTAGE Loop Override > SC+SPE Fusion > SPE Standalone > TAGE > 3G+ Base) *** */
+  /* *** s3 prediction selection (SEMANTAGE Loop Override > SC+SPE Fusion > TAGE > MBTB Base) *** */
   private val s3_mbtbResult     = RegEnable(mbtb.io.result, s2_fire)
   private val s3_baseTakenVec   = RegEnable(s2_baseTakenVec, s2_fire)
   private val s3_tagePrediction = RegEnable(tage.io.prediction, s2_fire)
   private val s3_scUsed         = RegEnable(sc.io.scUsed, s2_fire)
   private val s3_scTakenMask    = RegEnable(sc.io.scTakenMask, s2_fire)
-  private val s3_speUsed        = RegEnable(semantageSpe.io.speOverrideVec, s2_fire)
-  private val s3_speTakenMask   = RegEnable(semantageSpe.io.speTakenVec, s2_fire)
   private val s3_loopUsed       = RegEnable(semantageLoop.io.loopValidVec, s2_fire)
   private val s3_loopTakenMask  = RegEnable(semantageLoop.io.loopTakenVec, s2_fire)
   private val s3_compareMatrix  = RegEnable(s2_compareMatrix, s2_fire)
@@ -552,24 +529,20 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
     val tageTaken = s3_tagePrediction.takenVec(i).bits
     val useSc     = s3_scUsed(i)
     val scTaken   = s3_scTakenMask(i)
-    val useSpe    = s3_speUsed(i)
-    val speTaken  = s3_speTakenMask(i)
 
     s3_isJumpVec(i) ||
     (s3_isCondVec(i) &&
       MuxCase(
-        s3_baseTakenVec(i), // default: 3G+ preserved S1 Mini-TAGE / MBTB base table
+        s3_baseTakenVec(i), // default: MBTB base table
         Seq(
           useLoop -> loopTaken,
           useSc   -> scTaken,
-          useSpe  -> speTaken,
           useTage -> tageTaken
         )
       ))
   })
 
   XSPerfAccumulate("semantage_s3_loop_override_applied", s3_fire && !s3_flush && s3_loopUsed.asUInt.orR)
-  XSPerfAccumulate("semantage_s3_spe_override_applied", s3_fire && !s3_flush && s3_speUsed.asUInt.orR)
   private val s3_taken = s3_takenMask.reduce(_ || _)
 
   private val s3_firstTakenBranchOH = s3_compareMatrix.getLeastElementOH(s3_takenMask)
@@ -643,61 +616,6 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
     )
   }
 
-  // Wire Rev 4.0 3.500 KiB S1 Mini-TAGE & 2-Entry Ahead-Shadow Buffer (ASB) 1R1W Controller
-  private val s2_mtageSlotMaskW = WireInit(VecInit.fill(MtageSlots)(false.B))
-  private val s2_mtageDirMaskW  = WireInit(VecInit.fill(MtageSlots)(false.B))
-  for (i <- 0 until NumBtbResultEntries) {
-    val pos = mbtb.io.result(i).bits.cfiPosition
-    when(s2_isCondVec(i) && (!s2_taken || pos <= s2_prediction.cfiPosition)) {
-      val s = posToMtageSlot(pos)
-      s2_mtageSlotMaskW(s) := true.B
-      s2_mtageDirMaskW(s)  := s2_takenMask(i)
-    }
-  }
-  private val s3_mtageSlotMaskW = WireInit(VecInit.fill(MtageSlots)(false.B))
-  private val s3_mtageDirMaskW  = WireInit(VecInit.fill(MtageSlots)(false.B))
-  for (i <- 0 until NumBtbResultEntries) {
-    val pos = s3_mbtbResult(i).bits.cfiPosition
-    when(s3_isCondVec(i) && (!s3_taken || pos <= s3_prediction.cfiPosition)) {
-      val s = posToMtageSlot(pos)
-      s3_mtageSlotMaskW(s) := true.B
-      s3_mtageDirMaskW(s)  := s3_takenMask(i)
-    }
-  }
-
-  s1MiniTage.io.enable          := EnableSemantageS1MiniTage.B && (ctrl.ubtbEnable || ctrl.abtbEnable)
-  s1MiniTage.io.stageCtrl       := stageCtrl
-  s1MiniTage.io.startPc         := s0_startPc.get.unGuard
-  s1MiniTage.io.s1_startPc      := s1_startPc.get.unGuard
-  s1MiniTage.io.s1_baseSlotMask   := s1_mtageBaseSlotMask
-  s1MiniTage.io.s1_baseDirMask    := s1_mtageBaseDirMask
-  s1MiniTage.io.s1_macroCondShift := s1_macroCondShift
-  s1MiniTage.io.s2_override     := s2_override
-  s1MiniTage.io.s2_slotMask     := s2_mtageSlotMaskW.asUInt
-  s1MiniTage.io.s2_dirMask      := s2_mtageDirMaskW.asUInt
-  s1MiniTage.io.s3_override     := s3_override
-  s1MiniTage.io.s3_slotMask     := s3_mtageSlotMaskW.asUInt
-  s1MiniTage.io.s3_dirMask      := s3_mtageDirMaskW.asUInt
-  s1MiniTage.io.redirect        := redirect
-  s1MiniTage.io.train           := train
-
-  asbCtrl.io.enable         := EnableSemantageAsbCtrl.B && ctrl.mbtbEnable
-  asbCtrl.io.stageCtrl      := stageCtrl
-  asbCtrl.io.feStall        := s1_valid && !s1_fire
-  asbCtrl.io.beRedirect     := redirect.valid && !io.fromFtq.redirectFromIFU
-  asbCtrl.io.predecRedirect := redirect.valid && io.fromFtq.redirectFromIFU
-  asbCtrl.io.s3Redirect     := s3_override
-  asbCtrl.io.s2Redirect     := s2_override
-  asbCtrl.io.s0_valid       := s0_fire
-  asbCtrl.io.s0_pc          := s0_startPc.get.unGuard
-  asbCtrl.io.s0_ghr         := s1MiniTage.io.s0_ghr
-  asbCtrl.io.s1_valid       := s1_valid
-  asbCtrl.io.s1_pc          := s1_startPc.get.unGuard
-  asbCtrl.io.s1_ghr         := s1MiniTage.io.s1_ghr
-  asbCtrl.io.s1_nextPc      := s1_nextFetchTarget.unGuard
-  asbCtrl.io.s1_nextGhr     := s1MiniTage.io.s1_nextGhr
-  asbCtrl.io.s1_mtageHit    := s1MiniTage.io.s1_mtageHit
-
   private val s2_phrMeta = RegEnable(phr.io.phrMeta, s1_fire)
   private val s3_phrMeta = RegEnable(s2_phrMeta, s2_fire)
 
@@ -714,7 +632,6 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   s3_redirectMeta.commonHRMeta := s3_commonHRMeta
   s3_redirectMeta.ras          := ras.io.redirectMeta
   s3_redirectMeta.spe          := semantageSpe.io.redirectMeta
-  s3_redirectMeta.mtage        := s1MiniTage.io.redirectMeta
 
   private val s3_resolveMeta = Wire(new BpuResolveMeta)
   s3_resolveMeta.mbtb     := RegEnable(mbtb.io.meta, s2_fire)
@@ -725,7 +642,6 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   s3_resolveMeta.phr      := s3_phrMeta
   s3_resolveMeta.spe      := semantageSpe.io.resolveMeta
   s3_resolveMeta.loop     := semantageLoop.io.meta
-  s3_resolveMeta.mtage    := s1MiniTage.io.resolveMeta
   // s3_resolveMeta.debug_utage.foreach(_ := s3_utageMeta)
   s3_resolveMeta.utage := s3_utageMeta
 

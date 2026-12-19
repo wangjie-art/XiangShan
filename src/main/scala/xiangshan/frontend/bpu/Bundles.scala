@@ -34,8 +34,6 @@ import xiangshan.frontend.bpu.ras.RasCommitMeta
 import xiangshan.frontend.bpu.ras.RasRedirectMeta
 import xiangshan.frontend.bpu.sc.ScMeta
 import xiangshan.frontend.bpu.semantage.SemantageLoopMeta
-import xiangshan.frontend.bpu.semantage.SemantageMtageRedirectMeta
-import xiangshan.frontend.bpu.semantage.SemantageMtageResolveMeta
 import xiangshan.frontend.bpu.semantage.SemantageSpeRedirectMeta
 import xiangshan.frontend.bpu.semantage.SemantageSpeResolveMeta
 import xiangshan.frontend.bpu.tage.TageMeta
@@ -365,26 +363,24 @@ class BpuCommit(implicit p: Parameters) extends BpuBundle with HalfAlignHelper {
   val meta: BpuCommitMeta = new BpuCommitMeta
 }
 
-// metadata for redirect (e.g. speculative state recovery) & training (e.g. rasPtr, phr, SEMANTAGE SPE & S1 Mini-TAGE)
+// metadata for redirect (e.g. speculative state recovery) & training (e.g. rasPtr, phr, SEMANTAGE SPE)
 class BpuRedirectMeta(implicit p: Parameters) extends BpuBundle {
-  val phr:          PhrMeta                    = new PhrMeta
-  val commonHRMeta: CommonHRMeta               = new CommonHRMeta
-  val ras:          RasRedirectMeta            = new RasRedirectMeta
-  val spe:          SemantageSpeRedirectMeta   = new SemantageSpeRedirectMeta
-  val mtage:        SemantageMtageRedirectMeta = new SemantageMtageRedirectMeta
+  val phr:          PhrMeta                  = new PhrMeta
+  val commonHRMeta: CommonHRMeta             = new CommonHRMeta
+  val ras:          RasRedirectMeta          = new RasRedirectMeta
+  val spe:          SemantageSpeRedirectMeta = new SemantageSpeRedirectMeta
 }
 
-// metadata for resolve training (e.g. tage, mainBtb, SEMANTAGE SPE, Loop & S1 Mini-TAGE)
+// metadata for resolve training (e.g. tage, mainBtb, SEMANTAGE SPE & Loop)
 class BpuResolveMeta(implicit p: Parameters) extends BpuBundle {
-  val mbtb:     MainBtbMeta               = new MainBtbMeta
-  val tage:     TageMeta                  = new TageMeta
-  val sc:       ScMeta                    = new ScMeta
-  val ittage:   IttageMeta                = new IttageMeta
-  val phr:      PhrMeta                   = new PhrMeta
-  val commonHR: CommonHRResolveMeta       = new CommonHRResolveMeta
-  val spe:      SemantageSpeResolveMeta   = new SemantageSpeResolveMeta
-  val loop:     SemantageLoopMeta         = new SemantageLoopMeta
-  val mtage:    SemantageMtageResolveMeta = new SemantageMtageResolveMeta
+  val mbtb:     MainBtbMeta             = new MainBtbMeta
+  val tage:     TageMeta                = new TageMeta
+  val sc:       ScMeta                  = new ScMeta
+  val ittage:   IttageMeta              = new IttageMeta
+  val phr:      PhrMeta                 = new PhrMeta
+  val commonHR: CommonHRResolveMeta     = new CommonHRResolveMeta
+  val spe:      SemantageSpeResolveMeta = new SemantageSpeResolveMeta
+  val loop:     SemantageLoopMeta       = new SemantageLoopMeta
 
   // val debug_utage: Option[MicroTageMeta] = Option.when(!env.FPGAPlatform)(new MicroTageMeta)
   val utage: MicroTageMeta = new MicroTageMeta
