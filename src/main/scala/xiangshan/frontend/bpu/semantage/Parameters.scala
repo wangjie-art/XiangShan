@@ -9,7 +9,7 @@ import xiangshan.frontend.bpu.HasBpuParameters
 
 case class SemantageParameters(
     // Master switches (all enabled by default in DefaultConfig for Rev 4.0 maximum integration)
-    EnableSpe:                Boolean = true,
+    EnableSpe:                Boolean = false, // Phase 4fix10a: A/B disable SPE for clean ablation (uTAGE-2t + 4-Bank SC + TC)
     EnableLoopOverride:       Boolean = true,
     EnableShadowPrefetcher:   Boolean = true,
     EnableMultiExitUftb:      Boolean = true,
