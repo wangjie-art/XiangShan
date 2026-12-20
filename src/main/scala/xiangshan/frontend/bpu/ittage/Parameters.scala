@@ -25,8 +25,7 @@ case class IttageParameters(
       new IttageTableInfo(512, 8),
       new IttageTableInfo(512, 13),
       new IttageTableInfo(512, 16),
-      new IttageTableInfo(512, 32),
-      new IttageTableInfo(512, 64)
+      new IttageTableInfo(512, 32)
     ),
     NumBanks:           Int = 2,
     TagWidth:           Int = 9,

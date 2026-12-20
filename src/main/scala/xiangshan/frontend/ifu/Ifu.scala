@@ -1529,7 +1529,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
     ("miss_0_miss_1                ", io.toIBuffer.fire && s2_icachePerfInfo.miss0Miss1)
   )
   generatePerfEvent()
-  perfAnalyzer.io.ifuPerfCtrl.fromFtqBubble    := !io.fromICache.req.valid && io.fromICache.req.ready
+  perfAnalyzer.io.ifuPerfCtrl.fromFtqBubble    := !io.fromICache.req.valid && io.fromICache.req.ready && !s2_tcFastValid && !tcFastPipelineActive
   perfAnalyzer.io.ifuPerfCtrl.backendRedirect  := backendRedirect
   perfAnalyzer.io.ifuPerfCtrl.ifuWbRedirect    := wbRedirect.valid
   perfAnalyzer.io.ifuPerfCtrl.fromBpuFlush     := s0_flushFromBpu

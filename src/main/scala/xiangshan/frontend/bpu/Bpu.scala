@@ -284,6 +284,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   semantageLoop.io.s2_mbtbRes    := mbtb.io.result
   semantageLoop.io.redirectValid := redirect.valid
   semantageLoop.io.s2_flush      := s2_flush
+  semantageLoop.io.s3_override   := s3_override
   semantageLoop.io.train         := train
 
   macroBtb.io.enable    := EnableSemantageMacroBtb.B && (ctrl.ubtbEnable || ctrl.abtbEnable)
@@ -394,9 +395,9 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
     Mux(s1_ubtbPrediction.taken, s1_ubtbPrediction, fallThrough.io.prediction)
   )
 
-  // Phase 4 (Scheme A): 3-Taken Macro-Block S1 overlay (1 Macro-Block/cycle, zero S0->S1 bubble)
+  // Phase 4fix7: 2-Taken Macro-Block S1 overlay with 100% bit-exact PHR double-shift synchronization
   private val s1_macro = macroBtb.io.s1_pred
-  private val s1_macroActive = s1_macro.valid && s1_prediction.taken &&
+  private val s1_macroActive = s1_macro.valid && (s1_macro.numSegs === 2.U) && s1_prediction.taken &&
     !s1_prediction.attribute.isReturn && !s1_prediction.attribute.isCall &&
     (s1_prediction.cfiPosition === s1_macro.seg0EndPos) &&
     (s1_prediction.target.unGuard === s1_macro.seg1Pc.unGuard)
@@ -759,9 +760,12 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   phr.io.train.s3.phrMeta       := s3_phrMeta
   phr.io.train.s3.prediction    := s3_prediction
   phr.io.train.s3.startPc       := s3_startPc.get.unGuard
-  phr.io.s1Train.valid          := s1_fire
-  phr.io.s1Train.startPc        := s1_startPc.get.unGuard
-  phr.io.s1Train.prediction     := s1_prediction
+  phr.io.s1Train.valid            := s1_fire
+  phr.io.s1Train.startPc          := s1_startPc.get.unGuard
+  phr.io.s1Train.prediction       := s1_prediction
+  phr.io.s1Train.macroValid       := s1_macroActive
+  phr.io.s1Train.macroSeg1CfiPc   := getCfiPcFromPosition(s1_macro.seg1Pc, s1_macro.seg1EndPos).unGuard
+  phr.io.s1Train.macroFinalTarget := s1_macro.finalTarget.unGuard
 
   phr.io.commit.valid := io.fromFtq.train.fire
   phr.io.commit.bits.fromBpuTrain(train)

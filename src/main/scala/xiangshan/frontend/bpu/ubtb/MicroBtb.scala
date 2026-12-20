@@ -103,7 +103,8 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
   private val s1_slot1Idx6    = posToSlot6(s1_hitEntry.slot1.position)
   private val s1_slot2Idx6    = posToSlot6(s1_hitEntry.slot2.position)
 
-  private val s1_baseSlot1Taken = !enableMultiExit.B || s1_hitEntry.slot1.dirCtr(1)
+  // Phase 4fix7: Only gate slot1 with dirCtr when slot2 is valid; single-exit entries match baseline stability
+  private val s1_baseSlot1Taken = !enableMultiExit.B || !s1_hitEntry.slot2.valid || s1_hitEntry.slot1.dirCtr(1)
   private val s1_baseSlot2Taken = s1_hitEntry.slot2.taken
 
   // Export 6-slot base direction & slot mask to SemantageS1MiniTage
@@ -198,7 +199,7 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
       t1_updatedEntry.slot1.attribute      := t1_attribute
       t1_updatedEntry.slot1.target         := t1_target
       t1_updatedEntry.slot1.isStaticTarget := true.B
-      t1_updatedEntry.slot1.dirCtr         := Mux(t1_attribute.isConditional, 2.U, 3.U)
+      t1_updatedEntry.slot1.dirCtr         := 3.U
       t1_updatedEntry.slot1.targetCarry.foreach(_ := t1_targetCarry.get)
       t1_updatedEntry.slot2.valid := false.B
       t1_updatedEntry.slot2.taken := false.B
@@ -247,7 +248,7 @@ class MicroBtb(implicit p: Parameters) extends BasePredictor with HasMicroBtbPar
       t1_updatedEntry.slot1.attribute      := t1_attribute
       t1_updatedEntry.slot1.target         := t1_target
       t1_updatedEntry.slot1.isStaticTarget := true.B
-      t1_updatedEntry.slot1.dirCtr         := 2.U
+      t1_updatedEntry.slot1.dirCtr         := 3.U
       t1_updatedEntry.slot1.targetCarry.foreach(_ := t1_targetCarry.get)
       t1_updatedEntry.usefulCnt := t1_hitEntry.usefulCnt.getIncrease()
     }.elsewhen(enableMultiExit.B && t1_hitSlot2Same) {

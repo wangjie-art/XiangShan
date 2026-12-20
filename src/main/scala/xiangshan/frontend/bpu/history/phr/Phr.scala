@@ -47,11 +47,13 @@ class Phr(implicit p: Parameters) extends PhrModule with HasPhrParameters with H
   // s1Train, s2 override and s3 override commit to the physical PHR one
   // cycle later. A redirect cancels any pending write; either override also
   // cancels pending writes from s1.
-  private val pendingValid     = RegInit(false.B)
-  private val pendingTaken     = RegInit(false.B)
-  private val pendingLowBits   = RegInit(0.U(PathHashHighWidth.W))
-  private val pendingShiftBits = RegInit(0.U(Shamt.W))
-  private val pendingBits      = Cat(pendingLowBits, pendingShiftBits)
+  private val pendingValid        = RegInit(false.B)
+  private val pendingTaken        = RegInit(false.B)
+  private val pendingMacro        = RegInit(false.B)
+  private val pendingMacroTopBits = RegInit(0.U(Shamt.W))
+  private val pendingLowBits      = RegInit(0.U(PathHashHighWidth.W))
+  private val pendingShiftBits    = RegInit(0.U(Shamt.W))
+  private val pendingBits         = Cat(pendingLowBits, pendingShiftBits)
 
   // Read PHR through the logical view, including pending-write bypass.
   private def getPhr(ptr: PhrPtr): UInt =
@@ -67,7 +69,11 @@ class Phr(implicit p: Parameters) extends PhrModule with HasPhrParameters with H
     pendingValid,
     Mux(
       pendingTaken,
-      Cat(oldPhrValue(PhrHistoryLength - 1, PathHashWidth), pendingBits),
+      Mux(
+        pendingMacro,
+        Cat(oldPhrValue(PhrHistoryLength - 1, PathHashWidth + Shamt), pendingMacroTopBits, pendingBits),
+        Cat(oldPhrValue(PhrHistoryLength - 1, PathHashWidth), pendingBits)
+      ),
       Cat(oldPhrValue(PhrHistoryLength - 1, PathHashHighWidth), pendingLowBits)
     ),
     oldPhrValue
@@ -169,14 +175,24 @@ class Phr(implicit p: Parameters) extends PhrModule with HasPhrParameters with H
   s1Update       := getUpdatePtrs(s1UpdateData, s1HashComponents._2)
   private val s1ShiftBits = s1HashComponents._1
 
+  // Phase 4fix7: Bit-exact 2-segment Macro-Block PHR sync (apply seg1 path hash on top of seg0)
+  private val s1MacroActive    = io.s1Train.macroValid && io.s1Train.prediction.taken
+  private val s1MacroHashComp  = getPathHashComponents(io.s1Train.macroSeg1CfiPc, io.s1Train.macroFinalTarget)
+  private val s1MacroShiftBits = s1MacroHashComp._1
+  private val s1MacroHashHigh  = s1MacroHashComp._2
+  private val s1MacroPhrPtr    = s1Update.phrPtr - Shamt.U
+  private val s1MacroLowIn     = Cat(s1Update.phrLowBits(PathHashHighWidth - 1 - Shamt, 0), s1ShiftBits)
+  private val s1MacroPhrLow    = s1MacroHashHigh ^ s1MacroLowIn
+  private val s1MacroTopBits   = s1Update.phrLowBits(PathHashHighWidth - 1, PathHashHighWidth - Shamt)
+
   redirectS0PhrPtr     := redirectUpdate.phrPtr
   redirectS0PhrLowBits := redirectUpdate.phrLowBits
   s2S0PhrPtr           := s2Update.phrPtr
   s2S0PhrLowBits       := s2Update.phrLowBits
   s3S0PhrPtr           := s3Update.phrPtr
   s3S0PhrLowBits       := s3Update.phrLowBits
-  s1S0PhrPtr           := Mux(io.s1Train.prediction.taken, s1Update.phrPtr, s1_phrPtr)
-  s1S0PhrLowBits       := Mux(io.s1Train.prediction.taken, s1Update.phrLowBits, s1_phrLowBits)
+  s1S0PhrPtr           := Mux(io.s1Train.prediction.taken, Mux(s1MacroActive, s1MacroPhrPtr, s1Update.phrPtr), s1_phrPtr)
+  s1S0PhrLowBits       := Mux(io.s1Train.prediction.taken, Mux(s1MacroActive, s1MacroPhrLow, s1Update.phrLowBits), s1_phrLowBits)
 
   phrPtr := MuxCase(
     phrPtr,
@@ -259,6 +275,21 @@ class Phr(implicit p: Parameters) extends PhrModule with HasPhrParameters with H
     s1HashComponents._1
   )
 
+  private val s1_p1Phr = Cat(
+    pendingPhrValue(PhrHistoryLength - 1 - Shamt, PathHashHighWidth),
+    s1Update.phrLowBits,
+    s1ShiftBits
+  )
+  private val s1_macroOldestBits = Wire(new PhrAllFoldedHistoryOldestBits(AllFoldedHistoryInfo))
+  s1_macroOldestBits.read(VecInit(s1_p1Phr.asBools), s1Update.phrPtr)
+  private val s1MacroS0FoldedPhr = s1S0FoldedPhr.update(
+    s1_macroOldestBits,
+    s1MacroHashHigh,
+    Shamt,
+    s1MacroShiftBits
+  )
+  private val s1FinalS0FoldedPhr = Mux(s1MacroActive, s1MacroS0FoldedPhr, s1S0FoldedPhr)
+
   private val redirectBits = Cat(redirectS0PhrLowBits, redirectShiftBits)
 
   private val s1UpdateWins =
@@ -268,16 +299,20 @@ class Phr(implicit p: Parameters) extends PhrModule with HasPhrParameters with H
   pendingValid := s3UpdateWins || s2UpdateWins || s1UpdateWins
   when(s3UpdateWins) {
     pendingTaken     := s3_overrideData.taken
+    pendingMacro     := false.B
     pendingLowBits   := s3S0PhrLowBits
     pendingShiftBits := s3ShiftBits
   }.elsewhen(s2UpdateWins) {
     pendingTaken     := s2_overrideData.taken
+    pendingMacro     := false.B
     pendingLowBits   := s2S0PhrLowBits
     pendingShiftBits := s2ShiftBits
   }.elsewhen(s1UpdateWins) {
-    pendingTaken     := true.B
-    pendingLowBits   := s1S0PhrLowBits
-    pendingShiftBits := s1ShiftBits
+    pendingTaken        := true.B
+    pendingMacro        := s1MacroActive
+    pendingMacroTopBits := s1MacroTopBits
+    pendingLowBits      := s1S0PhrLowBits
+    pendingShiftBits    := Mux(s1MacroActive, s1MacroShiftBits, s1ShiftBits)
   }
 
   private val phrWriteValid   = redirectData.valid || pendingValid
@@ -289,6 +324,11 @@ class Phr(implicit p: Parameters) extends PhrModule with HasPhrParameters with H
     when(phrWriteTaken) {
       for (i <- 0 until PathHashWidth) {
         phr((phrWritePtr + (i + 1).U).value) := phrWriteBits(i)
+      }
+      when(!redirectData.valid && pendingMacro) {
+        for (i <- 0 until Shamt) {
+          phr((phrWritePtr + (PathHashWidth + i + 1).U).value) := pendingMacroTopBits(i)
+        }
       }
     }.otherwise {
       for (i <- 1 to PathHashHighWidth) {
@@ -306,7 +346,7 @@ class Phr(implicit p: Parameters) extends PhrModule with HasPhrParameters with H
       redirectData.valid                        -> redirectS0FoldedPhr,
       s3_override                               -> s3S0FoldedPhr,
       s2_override                               -> s2S0FoldedPhr,
-      (s1_valid && io.s1Train.prediction.taken) -> s1S0FoldedPhr
+      (s1_valid && io.s1Train.prediction.taken) -> s1FinalS0FoldedPhr
     )
   )
 

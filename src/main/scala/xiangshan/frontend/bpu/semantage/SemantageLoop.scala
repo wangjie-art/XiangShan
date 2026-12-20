@@ -42,6 +42,7 @@ class SemantageLoop(implicit p: Parameters)
     val stageCtrl:     StageCtrl              = Input(new StageCtrl)
     val redirectValid: Bool                   = Input(Bool())
     val s2_flush:      Bool                   = Input(Bool())
+    val s3_override:   Bool                   = Input(Bool())
     val s1_startPc:    Pc                     = Input(Pc())
     val s1_positions:  Vec[UInt]              = Input(Vec(NumBtbResultEntries, UInt(CfiPositionWidth.W)))
     val s2_mbtbRes:      Vec[Valid[Prediction]] = Input(Vec(NumBtbResultEntries, Valid(new Prediction)))
@@ -57,7 +58,8 @@ class SemantageLoop(implicit p: Parameters)
 
   private val setBits = log2Ceil(LoopSets) // 4 bits for 16 sets
   private val maxConf = ((1 << LoopConfWidth) - 1).U(LoopConfWidth.W)
-  private val armConf = 9.U(LoopConfWidth.W) // 3 consecutive stable trip counts arm override
+  private val armConf = 12.U(LoopConfWidth.W) // 4 consecutive stable trip counts arm override
+  private val minTrip = 4.U(LoopIterWidth.W)  // ignore 2-3 trip irregular branches (handled by TAGE+SC)
   private val maxAge  = ((1 << LoopAgeWidth) - 1).U(LoopAgeWidth.W)
 
   private val table = RegInit(
@@ -124,7 +126,7 @@ class SemantageLoop(implicit p: Parameters)
     val predTaken   = Mux(isExitIter, !entry.dir, entry.dir)
 
     s1_hitVec(i)  := hit
-    s1_ovrVec(i)  := hit && entry.specValid && (entry.conf >= armConf) && (entry.pastIter > 1.U)
+    s1_ovrVec(i)  := hit && entry.specValid && (entry.conf >= armConf) && (entry.pastIter >= minTrip)
     s1_predVec(i) := predTaken
     s1_wayVec(i)  := selWay
     s1_setVec(i)  := selSet
@@ -175,12 +177,17 @@ class SemantageLoop(implicit p: Parameters)
     0.U
   )
   private val s2_lockNow = !s2_selEntry.specValid && !s2_obsContinuing &&
-    (s2_selEntry.conf >= armConf) && (s2_rawNext === s2_selEntry.pastIter)
+    (s2_selEntry.conf >= armConf) && (s2_selEntry.pastIter >= minTrip) && (s2_rawNext === s2_selEntry.pastIter)
 
-  s2_willIncSpec  := s2_hasLoopHit && (s2_selEntry.pastIter > 1.U)
+  s2_willIncSpec  := s2_hasLoopHit && (s2_selEntry.pastIter >= minTrip)
   s2_incWay       := s2_selWay
   s2_incSet       := s2_selSet
   s2_nextSpecIter := Mux(s2_selEntry.specValid, s2_lockedNext, s2_syncNext)
+
+  // Track S2->S3 speculative increment so an S3 override cleanly invalidates a mis-incremented entry
+  private val s3_incValid = RegNext(s2_willIncSpec, false.B)
+  private val s3_incWay   = RegEnable(s2_incWay, s2_willIncSpec)
+  private val s3_incSet   = RegEnable(s2_incSet, s2_willIncSpec)
 
   when(s2_willIncSpec) {
     table(s2_selWay)(s2_selSet).specIter := s2_nextSpecIter
@@ -203,7 +210,7 @@ class SemantageLoop(implicit p: Parameters)
   // Prioritize backward loop-back conditional branch in the resolved block over leading guard branches
   private val t0_hasCond     = t0_condMask.asUInt.orR
   private val t0_hasBackCond = t0_backCondMask.asUInt.orR
-  private val t0_selOH       = Mux(t0_hasBackCond, PriorityEncoderOH(t0_backCondMask), PriorityEncoderOH(t0_condMask))
+  private val t0_selOH       = Mux(t0_hasBackCond, PriorityEncoderOH(t0_backCondMask.asUInt), PriorityEncoderOH(t0_condMask.asUInt))
   private val t0_br      = Mux1H(t0_selOH, t0_branches)
   private val t0_cfiPc   = getCfiPcFromPosition(io.train.startPc, t0_br.bits.cfiPosition).toUInt
   private val t0_tag     = loopTag(t0_cfiPc)
@@ -232,6 +239,7 @@ class SemantageLoop(implicit p: Parameters)
       when(t0_loopMispred) {
         // Self-suppress immediately whenever SemantageLoop itself caused a misprediction
         table(t0_hitWay)(setIdx).currIter  := Mux(continuing, nextIter, 0.U)
+        table(t0_hitWay)(setIdx).pastIter  := 0.U
         table(t0_hitWay)(setIdx).conf      := 0.U
         table(t0_hitWay)(setIdx).specIter  := 0.U
         table(t0_hitWay)(setIdx).specValid := false.B
@@ -301,13 +309,17 @@ class SemantageLoop(implicit p: Parameters)
     }
   }
 
-  // Selective redirect invalidation: only invalidate mid-iteration loops (specIter != 0), preserving idle armed loops
+  // S3 override invalidation: undo stale S2 speculative increment if S3 overrode the block
+  when(io.s3_override && s3_incValid) {
+    table(s3_incWay)(s3_incSet).specValid := false.B
+    table(s3_incWay)(s3_incSet).specIter  := 0.U
+  }
+
+  // Full redirect invalidation: clear speculative phase (including wrapped specIter == 0) while preserving learned conf/pastIter
   when(io.redirectValid) {
     for (w <- 0 until LoopWays; s <- 0 until LoopSets) {
-      when(table(w)(s).specIter =/= 0.U) {
-        table(w)(s).specValid := false.B
-        table(w)(s).specIter  := 0.U
-      }
+      table(w)(s).specValid := false.B
+      table(w)(s).specIter  := 0.U
     }
   }
 

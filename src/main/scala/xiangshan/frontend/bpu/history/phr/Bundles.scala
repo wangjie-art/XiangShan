@@ -44,9 +44,12 @@ object PhrPtr {
 }
 
 class S1Train(implicit p: Parameters) extends PhrBundle {
-  val valid:      Bool       = Bool()
-  val startPc:    Pc         = Pc()
-  val prediction: Prediction = new Prediction
+  val valid:            Bool       = Bool()
+  val startPc:          Pc         = Pc()
+  val prediction:       Prediction = new Prediction
+  val macroValid:       Bool       = Bool()
+  val macroSeg1CfiPc:   Pc         = Pc()
+  val macroFinalTarget: Pc         = Pc()
 }
 
 class PhrUpdateData(implicit p: Parameters) extends PhrBundle with HasPhrParameters with HalfAlignHelper {
