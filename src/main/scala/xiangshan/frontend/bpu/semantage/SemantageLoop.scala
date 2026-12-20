@@ -59,7 +59,7 @@ class SemantageLoop(implicit p: Parameters)
   private val setBits = log2Ceil(LoopSets) // 4 bits for 16 sets
   private val maxConf = ((1 << LoopConfWidth) - 1).U(LoopConfWidth.W)
   private val armConf = 12.U(LoopConfWidth.W) // 4 consecutive stable trip counts arm override
-  private val minTrip = 4.U(LoopIterWidth.W)  // ignore 2-3 trip irregular branches (handled by TAGE+SC)
+  private val minTrip = 3.U(LoopIterWidth.W)  // Phase 4fix8: recover 3-trip inner loops (bwaves/astar) guarded by armConf=12
   private val maxAge  = ((1 << LoopAgeWidth) - 1).U(LoopAgeWidth.W)
 
   private val table = RegInit(

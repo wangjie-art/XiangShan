@@ -157,8 +157,15 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private val s2_startPc = RegEnable(s1_startPc, s1_fire)
   private val s3_startPc = RegEnable(s2_startPc, s2_fire)
 
+  // Phase 4fix8: Track when current S1 block arrived via MacroBtb skipping seg1;
+  // AheadBtb/uTAGE indexed this block using seg0's PC, so suppress its S1 use and fastTrain/uTAGE pollution.
+  private val s1_fromMacroSkip = RegInit(false.B)
+  private val s2_fromMacroSkip = RegEnable(s1_fromMacroSkip, false.B, s1_fire)
+
   // abtb meta won't be sent to ftq, used for abtb fast train
-  private val s2_abtbMeta = RegEnable(abtb.io.meta, s1_fire)
+  private val s1_abtbMetaMasked = WireInit(abtb.io.meta)
+  s1_abtbMetaMasked.valid := abtb.io.meta.valid && !s1_fromMacroSkip
+  private val s2_abtbMeta = RegEnable(s1_abtbMetaMasked, s1_fire)
   private val s3_abtbMeta = RegEnable(s2_abtbMeta, s2_fire)
 
   private val s1_utageMeta     = Wire(new MicroTageMeta)
@@ -379,7 +386,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private val s1_compareMatrix      = CompareMatrix(s1_abtbPosition)
   private val s1_abtbFirstTakenBrOH = s1_compareMatrix.getLeastElementOH(s1_abtbTakenMask)
   private val s1_abtbFirstTakenBr   = Mux1H(s1_abtbFirstTakenBrOH, s1_abtbPrediction)
-  private val s1_abtbValid          = abtb.io.result.entries.map(_.valid).reduce(_ || _)
+  private val s1_abtbValid          = !s1_fromMacroSkip && abtb.io.result.entries.map(_.valid).reduce(_ || _)
 
   private val s1_abtbResult = Wire(new Prediction)
   s1_abtbResult       := s1_abtbFirstTakenBr
@@ -409,6 +416,11 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   private val s2_macroCondShift = RegEnable(s1_macroCondShift, 0.U(2.W), s1_fire)
   private val s3_macroCondShift = RegEnable(Mux(s2_override, 0.U(2.W), s2_macroCondShift), 0.U(2.W), s2_fire)
   s1_nextFetchTarget := Mux(s1_macroActive, s1_macro.finalTarget, s1_prediction.target)
+  when(s1_flush) {
+    s1_fromMacroSkip := false.B
+  }.elsewhen(s0_fire) {
+    s1_fromMacroSkip := s1_valid && s1_macroActive
+  }
 
   private val s1_taken = s1_prediction.taken
   private val useAbtb  = s1_abtbValid && s1_abtbResult.taken
@@ -429,7 +441,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   s2_realUtageMeta := s2_utageMeta
   s2_realUtageMeta.abtbResult.zipWithIndex.foreach { case (result, idx) =>
     result.valid :=
-      s2_utageMeta.abtbResult(idx).valid && (s2_utageMeta.abtbResult(idx).cfiPosition <= s2_s1Prediction.cfiPosition)
+      !s2_fromMacroSkip && s2_utageMeta.abtbResult(idx).valid && (s2_utageMeta.abtbResult(idx).cfiPosition <= s2_s1Prediction.cfiPosition)
   }
 
   private val s2_compareMatrix = RegEnable(CompareMatrix(mbtb.io.s1_positions), s1_fire)
