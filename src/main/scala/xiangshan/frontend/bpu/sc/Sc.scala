@@ -232,12 +232,10 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val s2_globalPercsum = VecInit(s1_globalPercsum.map(RegEnable(_, s1_fire)))
 
   // Fuse unbiased SEMANTAGE SPE (PPU + NOS CRCU v2 + IFFU) semantic perception sum into SC S2->S3 fusion tree
-  // Phase 4fix6: 0.50x light-deadzoned tie-breaker (|s| < 8 => 0, clamp [-48, +47]) to widen S3 SC win over baseline
+  // Phase 4fix9: 0.75x zero-deadzone fusion (s - (s >> 2), clamp [-64, +63]) to unlock SPE semantic signal in 50k windows
   private val s2_speScaledPercsum = VecInit(io.fromSpePercsum.map { s =>
-    val weak    = (s > -8.S) && (s < 8.S)
-    val shifted = (s >> 1).asSInt
-    val clamped = Mux(shifted > 47.S, 47.S(9.W), Mux(shifted < -48.S, -48.S(9.W), shifted(8, 0).asSInt))
-    Mux(weak, 0.S(9.W), clamped)
+    val scaled = s -& (s >> 2)
+    Mux(scaled > 63.S, 63.S(9.W), Mux(scaled < -64.S, -64.S(9.W), scaled(8, 0).asSInt))
   })
   private val s2_mergePercsum     = Seq(s2_pathPercsum, s2_globalPercsum, s2_bwPercsum, s2_imliPercsum, s2_speScaledPercsum)
   private val s2_sumPercsum       = VecInit.tabulate(NumWays)(j => ParallelSingedExpandingAdd(s2_mergePercsum.map(_(j))))
@@ -284,6 +282,9 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
 
   private val s2_totalPercsum = VecInit(s2_wayIdx.zip(s2_biasIdxLowBits).map { case (wayIdx, lowBits) =>
     s2_totalPercsumAll(wayIdx)(lowBits)
+  })
+  private val s2_noSpePred = VecInit(s2_totalPercsum.zip(s2_wayIdx).map { case (tot, wayIdx) =>
+    (tot -& s2_speScaledPercsum(wayIdx)) >= 0.S
   })
 
   private val s2_sumAboveThresholdShift1 = VecInit(s2_wayIdx.zip(s2_biasIdxLowBits).map { case (wayIdx, lowBits) =>
@@ -351,6 +352,7 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   io.meta.debug_scBWTakenVec.get     := VecInit(s2_bwPred.map(RegEnable(_, s2_fire)))
   io.meta.debug_scImliTakenVec.get   := VecInit(s2_imliPred.map(RegEnable(_, s2_fire)))
   io.meta.debug_scBiasTakenVec.get   := VecInit(s2_biasPred.map(RegEnable(_, s2_fire)))
+  io.meta.debug_scNoSpeTakenVec.get  := VecInit(s2_noSpePred.map(RegEnable(_, s2_fire)))
 
   io.meta.debug_predPathIdx.get   := RegEnable(MixedVecInit(s2_pathIdx), s2_fire) // for debug
   io.meta.debug_predGlobalIdx.get := RegEnable(MixedVecInit(s2_globalIdx), s2_fire)
@@ -716,10 +718,12 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val scGlobalWrongVec   = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val scBWCorrectVec     = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val scBWWrongVec       = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
-  private val scImliCorrectVec   = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
-  private val scImliWrongVec     = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
-  private val scBiasCorrectVec   = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
-  private val scBiasWrongVec     = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val scImliCorrectVec    = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val scImliWrongVec      = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val scBiasCorrectVec    = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val scBiasWrongVec      = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val speFlipScCorrectVec = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val speFlipScWrongVec   = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
 
   private val scUsedVec    = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val scNotUsedVec = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
@@ -749,6 +753,10 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
       scImliWrongVec(branchWayIdx)   := t1_writeTakenVec(i) =/= t1_meta.debug_scImliTakenVec.get(branchWayIdx)
       scBiasCorrectVec(branchWayIdx) := t1_writeTakenVec(i) === t1_meta.debug_scBiasTakenVec.get(branchWayIdx)
       scBiasWrongVec(branchWayIdx)   := t1_writeTakenVec(i) =/= t1_meta.debug_scBiasTakenVec.get(branchWayIdx)
+
+      val speFlippedSc = t1_meta.scPred(branchWayIdx) =/= t1_meta.debug_scNoSpeTakenVec.get(branchWayIdx)
+      speFlipScCorrectVec(branchWayIdx) := speFlippedSc && (t1_writeTakenVec(i) === t1_meta.scPred(branchWayIdx))
+      speFlipScWrongVec(branchWayIdx)   := speFlippedSc && (t1_writeTakenVec(i) =/= t1_meta.scPred(branchWayIdx))
 
       scUsedVec(branchWayIdx) := true.B
     }.otherwise {
@@ -838,6 +846,8 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   XSPerfAccumulate(s"total_sc_imli_wrong", scImliWrongVec.reduce(_ || _))
   XSPerfAccumulate(s"total_sc_bias_correct", scBiasCorrectVec.reduce(_ || _))
   XSPerfAccumulate(s"total_sc_bias_wrong", scBiasWrongVec.reduce(_ || _))
+  XSPerfAccumulate(s"total_spe_flip_sc_correct", speFlipScCorrectVec.reduce(_ || _))
+  XSPerfAccumulate(s"total_spe_flip_sc_wrong", speFlipScWrongVec.reduce(_ || _))
 
   XSPerfAccumulate(s"threshold_try_overflow", t1_writeValid && t1_thresholdOverflowVec.reduce(_ || _))
   XSPerfAccumulate(s"threshold_try_underflow", t1_writeValid && t1_thresholdUnderflowVec.reduce(_ || _))

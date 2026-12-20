@@ -351,64 +351,35 @@ class SemantageSpe(implicit p: Parameters)
   private def getBrOpTag(pc: UInt): UInt =
     pc(BrOpCacheTagBits + 5, 6) ^ pc(BrOpCacheTagBits + 11, 12)
 
-  // Write conditional branch operand + intra-block producer lineage metadata from cold IFU Block 0 into BrOpCache
+  // Write conditional branch operand + intra-block producer lineage metadata from BOTH cold IFU and TC hot-path Block 0 into BrOpCache
+  // Phase 4fix9: Unblock TC hot-path BrOpCache refills (TC accounts for ~72% of SPE batches) while guarding inBlock0 on dual-block TC hits
   private val ifuBlock0Start = io.fromIfu.blockStart(0).toUInt
   private val brOpWriteMask  = WireInit(VecInit.fill(BrOpCacheWays)(false.B))
   private val brOpWriteData  = WireInit(VecInit.fill(BrOpCacheWays)(0.U.asTypeOf(new SemantageBrOpEntry(BrOpCacheTagBits))))
+  private val laneNextProd   = WireDefault(regProd)
+  private val laneNextSlt    = WireDefault(VecInit(rvSltMask.asBools))
 
-  when(io.redirect.valid && io.enable) {
-    rvSltMask   := io.redirect.bits.meta.spe.rvSltMask
-    regProd(10) := io.redirect.bits.meta.spe.a0Lineage
-    regProd(0)  := 0.U
-  }.elsewhen(io.fromIfu.fire && io.enable && io.fromIfu.tcHit && io.fromIfu.tcSpe.valid) {
-    // Rev 4.0 Section 12.6: TC-512 Hot-Path Closed-Loop SPE Semantic Summary Sideband Update
-    val tcSpe     = io.fromIfu.tcSpe
-    val blkFp9    = pcFp9(tcSpe.blockStart.toUInt)
-    val foldTaint = tcSpe.callValid && tcSpe.retValid
-    val taintFp9  = Mux(foldTaint, ifuFoldFp(8, 0), callFp0(8, 0))
-    val nextProd  = WireDefault(regProd)
-    val nextSlt   = WireDefault(VecInit(rvSltMask.asBools))
-
-    for (r <- 1 until 32) {
-      val hitLoad = tcSpe.loadRdMask(r)
-      val hitSlt  = tcSpe.sltRdMask(r)
-      val srcKind = if (r == 2 || r == 8) 1.U(2.W) else if (r >= 10 && r <= 17) 2.U(2.W) else 3.U(2.W)
-      when(hitLoad) {
-        nextProd(r) := Cat(true.B, false.B, false.B, srcKind, 3.U(2.W), blkFp9)
-        nextSlt(r)  := false.B
-      }.elsewhen(hitSlt) {
-        nextProd(r) := Cat(false.B, regProd(r)(15) || regProd(r)(14), regProd(r)(13), srcKind, 2.U(2.W), blkFp9)
-        nextSlt(r)  := true.B
-      }
-      if (r == 10) {
-        when(tcSpe.retValid) {
-          nextProd(10) := Cat(false.B, false.B, true.B, 2.U(2.W), 0.U(2.W), taintFp9)
-          nextSlt(10)  := false.B
-        }
-      }
-    }
-    regProd    := nextProd
-    regProd(0) := 0.U
-    rvSltMask  := Cat(nextSlt.reverse)
-  }.elsewhen(io.fromIfu.fire && io.enable) {
-    // Cold-Path IFU Expanded RVI Instruction Stream Provenance Propagation + Intra-Block Snapshot
+  when(io.fromIfu.fire && io.enable) {
+    // Expanded RVI Instruction Stream Provenance Propagation + Intra-Block Snapshot (shared by cold IFU & TC hot-path BrOpCache refill)
     var nextProd     = WireDefault(regProd)
     var intraWritten = 0.U(32.W)
     var intraSlt     = 0.U(32.W)
     val nextSltBits  = WireDefault(VecInit(rvSltMask.asBools))
     for (k <- 0 until IBufferEnqueueWidth.min(12)) {
-      val lane   = io.fromIfu.lanes(k)
-      val inst   = lane.instr
-      val opcode = inst(6, 0)
-      val rd     = inst(11, 7)
-      val funct3 = inst(14, 12)
-      val rs1    = inst(19, 15)
-      val rs2    = inst(24, 20)
+      val lane       = io.fromIfu.lanes(k)
+      val lanePcUInt = lane.pc.toUInt
+      val inBlock0   = (lanePcUInt >= ifuBlock0Start) && ((lanePcUInt - ifuBlock0Start) < FetchBlockSize.U)
+      val inst       = lane.instr
+      val opcode     = inst(6, 0)
+      val rd         = inst(11, 7)
+      val funct3     = inst(14, 12)
+      val rs1        = inst(19, 15)
+      val rs2        = inst(24, 20)
 
-      val isCond = !io.fromIfu.tcHit && io.fromIfu.blockValid(0) && lane.valid && (opcode === "b1100011".U)
+      val isCond = io.fromIfu.blockValid(0) && lane.valid && inBlock0 && (opcode === "b1100011".U)
       val cfiPos = getAlignedPosition(
         io.fromIfu.blockStart(0),
-        ((lane.pc.toUInt - ifuBlock0Start) >> 1)(FetchBlockInstOffsetWidth - 1, 0)
+        ((lanePcUInt - ifuBlock0Start) >> 1)(FetchBlockInstOffsetWidth - 1, 0)
       )._1
       val way = getWayIdx(cfiPos)
       when(isCond) {
@@ -468,7 +439,7 @@ class SemantageSpe(implicit p: Parameters)
         (!isLoad) && srcRetProv,
         srcKind,
         prodKind,
-        pcFp9(lane.pc.toUInt)
+        pcFp9(lanePcUInt)
       )
 
       val updated = Wire(Vec(32, UInt(16.W)))
@@ -507,13 +478,15 @@ class SemantageSpe(implicit p: Parameters)
       nextProd     = updated
     }
     for (k <- 12 until IBufferEnqueueWidth.min(16)) {
-      val lane   = io.fromIfu.lanes(k)
-      val rs1    = lane.instr(19, 15)
-      val rs2    = lane.instr(24, 20)
-      val isCond = !io.fromIfu.tcHit && io.fromIfu.blockValid(0) && lane.valid && (lane.instr(6, 0) === "b1100011".U)
-      val cfiPos = getAlignedPosition(
+      val lane       = io.fromIfu.lanes(k)
+      val lanePcUInt = lane.pc.toUInt
+      val inBlock0   = (lanePcUInt >= ifuBlock0Start) && ((lanePcUInt - ifuBlock0Start) < FetchBlockSize.U)
+      val rs1        = lane.instr(19, 15)
+      val rs2        = lane.instr(24, 20)
+      val isCond     = io.fromIfu.blockValid(0) && lane.valid && inBlock0 && (lane.instr(6, 0) === "b1100011".U)
+      val cfiPos     = getAlignedPosition(
         io.fromIfu.blockStart(0),
-        ((lane.pc.toUInt - ifuBlock0Start) >> 1)(FetchBlockInstOffsetWidth - 1, 0)
+        ((lanePcUInt - ifuBlock0Start) >> 1)(FetchBlockInstOffsetWidth - 1, 0)
       )._1
       val way = getWayIdx(cfiPos)
       when(isCond) {
@@ -531,13 +504,52 @@ class SemantageSpe(implicit p: Parameters)
         brOpWriteData(way).intraProd2 := nextProd(rs2)
       }
     }
+    laneNextProd := nextProd
+    laneNextSlt  := nextSltBits
+  }
+
+  when(io.redirect.valid && io.enable) {
+    rvSltMask   := io.redirect.bits.meta.spe.rvSltMask
+    regProd(10) := io.redirect.bits.meta.spe.a0Lineage
+    regProd(0)  := 0.U
+  }.elsewhen(io.fromIfu.fire && io.enable && io.fromIfu.tcHit && io.fromIfu.tcSpe.valid) {
+    // Rev 4.0 Section 12.6: TC-512 Hot-Path Closed-Loop SPE Semantic Summary Sideband Update
+    val tcSpe     = io.fromIfu.tcSpe
+    val blkFp9    = pcFp9(tcSpe.blockStart.toUInt)
+    val foldTaint = tcSpe.callValid && tcSpe.retValid
+    val taintFp9  = Mux(foldTaint, ifuFoldFp(8, 0), callFp0(8, 0))
+    val nextProd  = WireDefault(regProd)
+    val nextSlt   = WireDefault(VecInit(rvSltMask.asBools))
+
+    for (r <- 1 until 32) {
+      val hitLoad = tcSpe.loadRdMask(r)
+      val hitSlt  = tcSpe.sltRdMask(r)
+      val srcKind = if (r == 2 || r == 8) 1.U(2.W) else if (r >= 10 && r <= 17) 2.U(2.W) else 3.U(2.W)
+      when(hitLoad) {
+        nextProd(r) := Cat(true.B, false.B, false.B, srcKind, 3.U(2.W), blkFp9)
+        nextSlt(r)  := false.B
+      }.elsewhen(hitSlt) {
+        nextProd(r) := Cat(false.B, regProd(r)(15) || regProd(r)(14), regProd(r)(13), srcKind, 2.U(2.W), blkFp9)
+        nextSlt(r)  := true.B
+      }
+      if (r == 10) {
+        when(tcSpe.retValid) {
+          nextProd(10) := Cat(false.B, false.B, true.B, 2.U(2.W), 0.U(2.W), taintFp9)
+          nextSlt(10)  := false.B
+        }
+      }
+    }
     regProd    := nextProd
     regProd(0) := 0.U
-    rvSltMask  := Cat(nextSltBits.reverse)
+    rvSltMask  := Cat(nextSlt.reverse)
+  }.elsewhen(io.fromIfu.fire && io.enable) {
+    regProd    := laneNextProd
+    regProd(0) := 0.U
+    rvSltMask  := Cat(laneNextSlt.reverse)
   }
 
   brOpCache.io.w.apply(
-    valid = io.fromIfu.fire && !io.fromIfu.tcHit && brOpWriteMask.asUInt.orR && io.enable,
+    valid = io.fromIfu.fire && brOpWriteMask.asUInt.orR && io.enable,
     data = brOpWriteData,
     setIdx = getBrOpSet(ifuBlock0Start),
     waymask = brOpWriteMask.asUInt
@@ -830,6 +842,8 @@ class SemantageSpe(implicit p: Parameters)
   XSPerfAccumulate("semantage_spe_call_ret_fold", ifuIsCallRetFold)
   XSPerfAccumulate("semantage_spe_partial_call_replay", io.redirect.valid && io.enable && io.partialRollbackHasCall)
   XSPerfAccumulate("semantage_spe_ret_a0_taint", io.fromIfu.fire && io.enable && ifuHasRet)
+  XSPerfAccumulate("semantage_spe_brop_write", io.fromIfu.fire && io.enable && brOpWriteMask.asUInt.orR)
+  XSPerfAccumulate("semantage_spe_brop_hit", s2_fire && s2_brOpHitMask.orR)
   XSPerfAccumulate("semantage_spe_s2_override_cand", s2_fire && s2_speUsedVec.asUInt.orR)
   XSPerfAccumulate("semantage_spe_train_updates", t1_needTrain)
 }

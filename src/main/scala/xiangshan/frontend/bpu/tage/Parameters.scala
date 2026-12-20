@@ -24,16 +24,15 @@ case class TageParameters(
     TableInfos: Seq[TageTableInfo] = Seq(
       // TageTableInfo(Size, NumWays, HistoryLength)
       // Size = NumSets * NumWays * NumBanks
-      // Phase 4fix8: Capacity-Aware Bank-Dense 8-table TAGE (exact 8 geometric tables 4..397, zero allocation dilution,
-      // zero S2 mux depth growth; reinvest freed S1MiniTage/AsbCtrl budget to 2x mid/long tables T2..T7: 4096 -> 8192)
+      // Phase 4fix9: Revert unprofitable 2x TAGE (fix8 T2..T7 8192 hurt SC/accuracy on 50k SimPoints); restore exact 8x4096 baseline
       new TageTableInfo(4096, 2, 4),
       new TageTableInfo(4096, 2, 9),
-      new TageTableInfo(8192, 2, 17),
-      new TageTableInfo(8192, 2, 29),
-      new TageTableInfo(8192, 2, 56),
-      new TageTableInfo(8192, 2, 109),
-      new TageTableInfo(8192, 2, 211),
-      new TageTableInfo(8192, 2, 397)
+      new TageTableInfo(4096, 2, 17),
+      new TageTableInfo(4096, 2, 29),
+      new TageTableInfo(4096, 2, 56),
+      new TageTableInfo(4096, 2, 109),
+      new TageTableInfo(4096, 2, 211),
+      new TageTableInfo(4096, 2, 397)
     ),
     NumBanks:              Int = 4, // to alleviate read-write conflicts in single-port SRAM
     TagWidth:              Int = 13,

@@ -45,7 +45,7 @@ case class ScParameters(
     CtrWidth:            Int = 6,
     ThresholdWidth:      Int = 13,
     ThresholdInit:       Int = 1130, // magic number,greater than min and less than max
-    NumBanks:            Int = 2,
+    NumBanks:            Int = 4, // Phase 4fix9: 2 -> 4 banks to halve t0_writeConflict (was 10.24%/cyc)
     WriteBufferSize:     Int = 4,
     EnableScTrace:       Boolean = false
 ) {}
