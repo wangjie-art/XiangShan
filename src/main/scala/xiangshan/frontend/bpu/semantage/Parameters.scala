@@ -9,9 +9,9 @@ import xiangshan.frontend.bpu.HasBpuParameters
 
 case class SemantageParameters(
     // Master switches (all enabled by default in DefaultConfig for Rev 4.0 maximum integration)
-    EnableSpe:                Boolean = true, // Phase 4fix11a: Native Semantic-SC feature extractor (CRCU+IFFU + PPU)
+    EnableSpe:                Boolean = true, // Phase 4fix12a: BPU-side Zero-Lag BSSC + Speculative Cross-Block PPU + CRCU/IFFU
     EnableLoopOverride:       Boolean = true,
-    EnableShadowPrefetcher:   Boolean = false, // Phase 4fix11b: A/B disable ShadowPrefetcher to test L2/DRAM contention on backend-bound points
+    EnableShadowPrefetcher:   Boolean = true, // Restored: 11b proved disabling hurt mispred (0.672%->0.691%) & SC (0.208%->0.228%)
     EnableMultiExitUftb:      Boolean = true,
     EnableFtqPartialRollback: Boolean = true,
     EnableS1MiniTage:         Boolean = false,

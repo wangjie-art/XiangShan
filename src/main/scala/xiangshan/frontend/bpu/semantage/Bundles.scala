@@ -110,27 +110,29 @@ class SemantageMtageResolveMeta(implicit p: Parameters) extends BpuBundle with H
  * Speculative recovery snapshot for SPE v2 (NOS RAS+CRCU v2 call-stack fingerprint, IFFU target flow, PPU return taint & SLT mask).
  */
 class SemantageSpeRedirectMeta(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
-  val callHist:   UInt = UInt(CallHistLength.W)
-  val callFp0:    UInt = UInt(CallFpWidth.W)
-  val callFp1:    UInt = UInt(CallFpWidth.W)
-  val callFp2:    UInt = UInt(CallFpWidth.W)
-  val nosPtr:     UInt = UInt(log2Ceil(NosSpecDepth).W)
-  val indTgtHist: UInt = UInt(IndTgtHistLength.W)
-  val flowGhist:  UInt = UInt(FlowGhistLength.W)
-  val rvSltMask:  UInt = UInt(32.W)
-  val a0Lineage:  UInt = UInt(16.W)
+  val callHist:     UInt = UInt(CallHistLength.W)
+  val callFp0:      UInt = UInt(CallFpWidth.W)
+  val callFp1:      UInt = UInt(CallFpWidth.W)
+  val callFp2:      UInt = UInt(CallFpWidth.W)
+  val nosPtr:       UInt = UInt(log2Ceil(NosSpecDepth).W)
+  val indTgtHist:   UInt = UInt(IndTgtHistLength.W)
+  val flowGhist:    UInt = UInt(FlowGhistLength.W)
+  val rvSltMask:    UInt = UInt(32.W)
+  val specLoadMask: UInt = UInt(32.W)
+  val specRetMask:  UInt = UInt(32.W)
+  val a0Lineage:    UInt = UInt(16.W)
 }
 
 /**
- * Phase 4fix11a: Native Semantic-SC Feature Bus from SPE (PPU + NOS CRCU + IFFU) -> SC.
- * - s0_crcuFlowFeat (64b) & s0_hasCrcuFlowCtx: ready at S0 (pure FF) for native 4-bank SC CRCU+IFFU table.
- * - s1_ppuFeat (64b) & s1_brOpHitMask (8b): ready at S1 (from BrOpCache) for native 4-bank 1R1W SC PPU table.
+ * Phase 4fix12a: Native Semantic-SC Feature Bus from SPE (Zero-Lag BSSC Cross-Block PPU + NOS CRCU + IFFU) -> SC.
+ * - s0_crcuFlowFeat (16b) & s0_hasCrcuFlowCtx: ready at S0 (pure FF) for 256-set 4-bank SC CRCU+IFFU table.
+ * - s1_ppuFeat (16b) & s1_brOpHitMask (8b): ready at S1 (from BrOpCache + speculative BSSC) for 256-set 4-bank SC PPU table.
  */
 class SpeToScIO(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
   val enable:            Bool = Bool()
-  val s0_crcuFlowFeat:   UInt = UInt(64.W)
+  val s0_crcuFlowFeat:   UInt = UInt(16.W)
   val s0_hasCrcuFlowCtx: Bool = Bool()
-  val s1_ppuFeat:        UInt = UInt(64.W)
+  val s1_ppuFeat:        UInt = UInt(16.W)
   val s1_brOpHitMask:    UInt = UInt(SpeGehlWays.W)
 }
 

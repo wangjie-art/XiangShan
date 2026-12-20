@@ -33,6 +33,14 @@ class SemantageBrOpEntry(tagBits: Int) extends Bundle {
   val intraProd2: UInt = UInt(16.W)
 }
 
+class SemantageBsscEntry(tagBits: Int) extends Bundle {
+  val valid:       Bool = Bool()
+  val tag:         UInt = UInt(tagBits.W)
+  val writeRdMask: UInt = UInt(32.W)
+  val loadRdMask:  UInt = UInt(32.W)
+  val sltRdMask:   UInt = UInt(32.W)
+  val hasRet:      Bool = Bool()
+}
 
 /**
  * Wangjie Rev 4.0 SEMANTAGE Semantic Provenance Engine v2 (SPE + NOS RAS-32/CRCU v2 + Closed-Loop TC-512 Sideband):
@@ -101,6 +109,18 @@ class SemantageSpe(implicit p: Parameters)
   private val regProd   = RegInit(VecInit(Seq.fill(32)(0.U(16.W))))
   private val rvSltMask = RegInit(0.U(32.W))
 
+  // Phase 4fix12a: Zero-lag BPU-side speculative cross-block PPU masks stepped by bsscSram at S1/S2/S3
+  private val specLoadMask = RegInit(0.U(32.W))
+  private val specSltMask  = RegInit(0.U(32.W))
+  private val specRetMask  = RegInit(0.U(32.W))
+
+  private val s1_bsscHitW   = Wire(Bool())
+  private val s1_bsscEntryW = Wire(new SemantageBsscEntry(BrOpCacheTagBits))
+  private val s2_bsscHit    = RegEnable(s1_bsscHitW, false.B, io.stageCtrl.s1_fire && io.enable)
+  private val s2_bsscEntry  = RegEnable(s1_bsscEntryW, 0.U.asTypeOf(new SemantageBsscEntry(BrOpCacheTagBits)), io.stageCtrl.s1_fire && io.enable)
+  private val s3_bsscHit    = RegEnable(s2_bsscHit, false.B, io.stageCtrl.s2_fire && io.enable)
+  private val s3_bsscEntry  = RegEnable(s2_bsscEntry, 0.U.asTypeOf(new SemantageBsscEntry(BrOpCacheTagBits)), io.stageCtrl.s2_fire && io.enable)
+
   /* --------------------------------------------------------------------------------------------------------------
      2. Unified Speculative NOS RAS-32 + CRCU v2 (Shadow Top-3 FPs + 32e NOS + CALL->RET Fold + Partial Replay)
      -------------------------------------------------------------------------------------------------------------- */
@@ -158,16 +178,35 @@ class SemantageSpe(implicit p: Parameters)
     next
   }
 
+  private def stepBssc(
+      base: SemantageSpeRedirectMeta,
+      hit:  Bool,
+      ent:  SemantageBsscEntry,
+      pred: Prediction
+  ): (UInt, UInt, UInt) = {
+    val isPureRet = pred.taken && pred.attribute.hasPop && !pred.attribute.hasPush
+    val clrMask   = Mux(hit, ~ent.writeRdMask, "hffff_ffff".U(32.W))
+    val ldAfter   = (base.specLoadMask & clrMask) | Mux(hit, ent.loadRdMask, 0.U(32.W))
+    val sltAfter  = (base.rvSltMask & clrMask) | Mux(hit, ent.sltRdMask, 0.U(32.W))
+    val retClr    = base.specRetMask & clrMask
+    val retAfter  = Mux(isPureRet || (hit && ent.hasRet), retClr | "h0000_0400".U(32.W), retClr)
+    val ldFinal   = Mux(isPureRet, ldAfter & "hffff_fbff".U(32.W), ldAfter) & "hffff_fffe".U(32.W)
+    val sltFinal  = Mux(isPureRet, sltAfter & "hffff_fbff".U(32.W), sltAfter) & "hffff_fffe".U(32.W)
+    (ldFinal, sltFinal, retAfter & "hffff_fffe".U(32.W))
+  }
+
   private val curSnap = Wire(new SemantageSpeRedirectMeta)
-  curSnap.callHist   := callHist
-  curSnap.callFp0    := callFp0
-  curSnap.callFp1    := callFp1
-  curSnap.callFp2    := callFp2
-  curSnap.nosPtr     := nosPtr
-  curSnap.indTgtHist := indTgtHist
-  curSnap.flowGhist  := flowGhist
-  curSnap.rvSltMask  := rvSltMask
-  curSnap.a0Lineage  := regProd(10)
+  curSnap.callHist     := callHist
+  curSnap.callFp0      := callFp0
+  curSnap.callFp1      := callFp1
+  curSnap.callFp2      := callFp2
+  curSnap.nosPtr       := nosPtr
+  curSnap.indTgtHist   := indTgtHist
+  curSnap.flowGhist    := flowGhist
+  curSnap.rvSltMask    := specSltMask
+  curSnap.specLoadMask := specLoadMask
+  curSnap.specRetMask  := specRetMask
+  curSnap.a0Lineage    := regProd(10)
 
   private val s1_baseSnap = RegEnable(curSnap, io.stageCtrl.s0_fire && io.enable)
   private val s2_baseSnap = RegEnable(s1_baseSnap, io.stageCtrl.s1_fire && io.enable)
@@ -176,6 +215,10 @@ class SemantageSpe(implicit p: Parameters)
   private val s1_postSnap = stepSpeHist(curSnap, io.s1_startPc, io.s1_prediction)
   private val s2_postSnap = stepSpeHist(s2_baseSnap, io.s2_startPc, io.s2_prediction)
   private val s3_postSnap = stepSpeHist(s3_baseSnap, io.s3_startPc, io.s3_prediction)
+
+  private val s1_bsscNext = stepBssc(curSnap, s1_bsscHitW, s1_bsscEntryW, io.s1_prediction)
+  private val s2_bsscNext = stepBssc(s2_baseSnap, s2_bsscHit, s2_bsscEntry, io.s2_prediction)
+  private val s3_bsscNext = stepBssc(s3_baseSnap, s3_bsscHit, s3_bsscEntry, io.s3_prediction)
 
   // Detect intra-block CALL -> RET folding on IFU cold decode or TC-512 hot-path SPE sideband
   private val ifuHasCall = Mux(
@@ -248,6 +291,10 @@ class SemantageSpe(implicit p: Parameters)
       indTgtHist := rMeta.indTgtHist
     }
     flowGhist := Cat(rMeta.flowGhist(FlowGhistLength - 2, 0), rTaken)
+    val rPureRet = rTaken && rAttr.hasPop && !rAttr.hasPush
+    specLoadMask := Mux(rPureRet, rMeta.specLoadMask & "hffff_fbff".U(32.W), rMeta.specLoadMask) & "hffff_fffe".U(32.W)
+    specSltMask  := Mux(rPureRet, rMeta.rvSltMask & "hffff_fbff".U(32.W), rMeta.rvSltMask) & "hffff_fffe".U(32.W)
+    specRetMask  := Mux(rPureRet, rMeta.specRetMask | "h0000_0400".U(32.W), rMeta.specRetMask) & "hffff_fffe".U(32.W)
   }.elsewhen(io.s3_override && io.enable) {
     callHist   := s3_postSnap.callHist
     callFp0    := s3_postSnap.callFp0
@@ -257,8 +304,11 @@ class SemantageSpe(implicit p: Parameters)
     when(io.s3_prediction.taken && io.s3_prediction.attribute.hasPush && !io.s3_prediction.attribute.hasPop) {
       nosRingFp(s3_baseSnap.nosPtr) := s3_postSnap.callFp0
     }
-    indTgtHist := s3_postSnap.indTgtHist
-    flowGhist  := s3_postSnap.flowGhist
+    indTgtHist   := s3_postSnap.indTgtHist
+    flowGhist    := s3_postSnap.flowGhist
+    specLoadMask := s3_bsscNext._1
+    specSltMask  := s3_bsscNext._2
+    specRetMask  := s3_bsscNext._3
   }.elsewhen(io.s2_override && io.enable) {
     callHist   := s2_postSnap.callHist
     callFp0    := s2_postSnap.callFp0
@@ -268,8 +318,11 @@ class SemantageSpe(implicit p: Parameters)
     when(io.s2_prediction.taken && io.s2_prediction.attribute.hasPush && !io.s2_prediction.attribute.hasPop) {
       nosRingFp(s2_baseSnap.nosPtr) := s2_postSnap.callFp0
     }
-    indTgtHist := s2_postSnap.indTgtHist
-    flowGhist  := s2_postSnap.flowGhist
+    indTgtHist   := s2_postSnap.indTgtHist
+    flowGhist    := s2_postSnap.flowGhist
+    specLoadMask := s2_bsscNext._1
+    specSltMask  := s2_bsscNext._2
+    specRetMask  := s2_bsscNext._3
   }.elsewhen(io.stageCtrl.s1_fire && io.enable) {
     val baseHist = Mux(
       ifuIsCallRetFold,
@@ -284,15 +337,17 @@ class SemantageSpe(implicit p: Parameters)
     when(io.s1_prediction.taken && io.s1_prediction.attribute.hasPush && !io.s1_prediction.attribute.hasPop) {
       nosRingFp(curSnap.nosPtr) := s1_postSnap.callFp0
     }
-    indTgtHist := s1_postSnap.indTgtHist
-    flowGhist  := s1_postSnap.flowGhist
+    indTgtHist   := s1_postSnap.indTgtHist
+    flowGhist    := s1_postSnap.flowGhist
+    specLoadMask := s1_bsscNext._1
+    specSltMask  := s1_bsscNext._2
+    specRetMask  := s1_bsscNext._3
   }.elsewhen(ifuIsCallRetFold) {
     // Intra-block CALL->RET fold: net NOS stack delta = 0, fold CALL+RET into callHist
     callHist := foldCallHistPop(foldCallHistPush(callHist, ifuFoldFp), ifuFoldFp)
   }
 
   io.redirectMeta           := s3_baseSnap
-  io.redirectMeta.rvSltMask := rvSltMask
   io.redirectMeta.a0Lineage := regProd(10)
 
   /* --------------------------------------------------------------------------------------------------------------
@@ -311,6 +366,20 @@ class SemantageSpe(implicit p: Parameters)
     suffix = Option("semantage_brop")
   ))
 
+  // Phase 4fix12a: BPU-side Block Semantic Summary Cache (256 sets x 110b ≈ 3.44 KiB), read at BPU S0 in parallel with brOpCache
+  private val bsscSram = Module(new SRAMTemplate(
+    new SemantageBsscEntry(BrOpCacheTagBits),
+    set = BrOpCacheSets,
+    way = 1,
+    singlePort = false,
+    shouldReset = true,
+    holdRead = true,
+    bypassWrite = true,
+    hasMbist = hasMbist,
+    hasSramCtl = hasSramCtl,
+    suffix = Option("semantage_bssc")
+  ))
+
   private def getBrOpSet(pc: UInt): UInt = pc(log2Ceil(BrOpCacheSets) + 5, 6)
   private def getBrOpTag(pc: UInt): UInt =
     pc(BrOpCacheTagBits + 5, 6) ^ pc(BrOpCacheTagBits + 11, 12)
@@ -320,6 +389,8 @@ class SemantageSpe(implicit p: Parameters)
   private val ifuBlock0Start = io.fromIfu.blockStart(0).toUInt
   private val brOpWriteMask  = WireInit(VecInit.fill(BrOpCacheWays)(false.B))
   private val brOpWriteData  = WireInit(VecInit.fill(BrOpCacheWays)(0.U.asTypeOf(new SemantageBrOpEntry(BrOpCacheTagBits))))
+  private val bsscWriteValid = WireDefault(false.B)
+  private val bsscWriteData  = WireDefault(0.U.asTypeOf(new SemantageBsscEntry(BrOpCacheTagBits)))
   private val laneNextProd   = WireDefault(regProd)
   private val laneNextSlt    = WireDefault(VecInit(rvSltMask.asBools))
 
@@ -328,6 +399,10 @@ class SemantageSpe(implicit p: Parameters)
     var nextProd     = WireDefault(regProd)
     var intraWritten = 0.U(32.W)
     var intraSlt     = 0.U(32.W)
+    var blkWriteMask = 0.U(32.W)
+    var blkLoadMask  = 0.U(32.W)
+    var blkSltMask   = 0.U(32.W)
+    var blkHasRet    = false.B
     val nextSltBits  = WireDefault(VecInit(rvSltMask.asBools))
     for (k <- 0 until IBufferEnqueueWidth.min(12)) {
       val lane       = io.fromIfu.lanes(k)
@@ -436,10 +511,16 @@ class SemantageSpe(implicit p: Parameters)
       when(lane.valid && lane.attribute.hasPop && !lane.attribute.hasPush) {
         nextSltBits(10) := false.B
       }
-      val rdOH = UIntToOH(rd, 32)
-      intraWritten = Mux(writesRd, intraWritten | rdOH, intraWritten)
-      intraSlt     = Mux(writesRd, Mux(isSlt, intraSlt | rdOH, intraSlt & (~rdOH).asUInt), intraSlt)
-      nextProd     = updated
+      val rdOH       = UIntToOH(rd, 32)
+      val b0WritesRd = io.fromIfu.blockValid(0) && inBlock0 && writesRd
+      val b0PureRet  = io.fromIfu.blockValid(0) && inBlock0 && lane.valid && lane.attribute.hasPop && !lane.attribute.hasPush
+      blkWriteMask   = Mux(b0WritesRd, blkWriteMask | rdOH, blkWriteMask)
+      blkLoadMask    = Mux(b0WritesRd, Mux(isLoad, blkLoadMask | rdOH, blkLoadMask & (~rdOH).asUInt), blkLoadMask)
+      blkSltMask     = Mux(b0WritesRd, Mux(isSlt, blkSltMask | rdOH, blkSltMask & (~rdOH).asUInt), blkSltMask)
+      blkHasRet      = blkHasRet || b0PureRet
+      intraWritten   = Mux(writesRd, intraWritten | rdOH, intraWritten)
+      intraSlt       = Mux(writesRd, Mux(isSlt, intraSlt | rdOH, intraSlt & (~rdOH).asUInt), intraSlt)
+      nextProd       = updated
     }
     for (k <- 12 until IBufferEnqueueWidth.min(16)) {
       val lane       = io.fromIfu.lanes(k)
@@ -468,8 +549,15 @@ class SemantageSpe(implicit p: Parameters)
         brOpWriteData(way).intraProd2 := nextProd(rs2)
       }
     }
-    laneNextProd := nextProd
-    laneNextSlt  := nextSltBits
+    bsscWriteValid            := io.fromIfu.blockValid(0) && (blkWriteMask.orR || blkHasRet)
+    bsscWriteData.valid       := true.B
+    bsscWriteData.tag         := getBrOpTag(ifuBlock0Start)
+    bsscWriteData.writeRdMask := blkWriteMask & "hffff_fffe".U(32.W)
+    bsscWriteData.loadRdMask  := blkLoadMask & "hffff_fffe".U(32.W)
+    bsscWriteData.sltRdMask   := blkSltMask & "hffff_fffe".U(32.W)
+    bsscWriteData.hasRet      := blkHasRet
+    laneNextProd              := nextProd
+    laneNextSlt               := nextSltBits
   }
 
   // Phase 4fix10b: Uniformly update regProd/rvSltMask from full laneNextProd on BOTH cold IFU and TC hot-path
@@ -490,11 +578,17 @@ class SemantageSpe(implicit p: Parameters)
     setIdx = getBrOpSet(ifuBlock0Start),
     waymask = brOpWriteMask.asUInt
   )
+  bsscSram.io.w.apply(
+    valid = bsscWriteValid && io.enable,
+    data = bsscWriteData,
+    setIdx = getBrOpSet(ifuBlock0Start),
+    waymask = 1.U(1.W)
+  )
 
   /* --------------------------------------------------------------------------------------------------------------
-     4. Native Semantic-SC Feature Extraction (Phase 4fix11a: External GEHL SRAMs Removed -> Native SC Tables)
+     4. Native Semantic-SC Feature Extraction (Phase 4fix12a: Zero-Lag BSSC + 256-Set 16-bit Low-Aliasing Features)
      -------------------------------------------------------------------------------------------------------------- */
-  io.sramResetDone := brOpCache.io.resetDone
+  io.sramResetDone := brOpCache.io.resetDone && bsscSram.io.resetDone
 
   private val s0_fire   = io.stageCtrl.s0_fire && io.enable
   private val s1_fire   = io.stageCtrl.s1_fire && io.enable
@@ -503,44 +597,58 @@ class SemantageSpe(implicit p: Parameters)
   private val s1_pcUInt = io.s1_startPc.toUInt
 
   brOpCache.io.r.apply(s0_fire, getBrOpSet(s0_pcUInt))
+  bsscSram.io.r.apply(s0_fire, getBrOpSet(s0_pcUInt))
 
-  // S0: Pure-FF CRCU call-stack + IFFU indirect-target fingerprint (64 bits, zero-bubble for native 4-Bank SC)
-  private val s0_crcuFlowFeat   = Cat(callHist(27, 0), callFp0(11, 0), callFp1(7, 0), indTgtHist(15, 0))
+  // S0: Compact 16-bit low-entropy CRCU call-stack + IFFU indirect-target fingerprint (2:1 fold into 256-set SC)
+  private val s0_crcuFlowFeat   = Cat(callFp0(7, 0), callHist(3, 0) ^ indTgtHist(3, 0), callFp1(3, 0))
   private val s0_hasCrcuFlowCtx = (callHist =/= 0.U) || (callFp0 =/= 0.U) || (indTgtHist =/= 0.U)
 
   private val s1_brOps   = brOpCache.io.r.resp.data
   private val s1_brOpTag = getBrOpTag(s1_pcUInt)
   private val s1_ghrTail = RegEnable(io.ghrTail, s0_fire)
 
-  private def packSemanticFeat(op: SemantageBrOpEntry, hit: Bool, ghist16: UInt): UInt = {
+  s1_bsscEntryW := bsscSram.io.r.resp.data(0)
+  s1_bsscHitW   := s1_bsscEntryW.valid && (s1_bsscEntryW.tag === s1_brOpTag)
+
+  private def packSemanticFeat(op: SemantageBrOpEntry, hit: Bool, ghist4: UInt): (UInt, Bool) = {
     val rs1      = Mux(hit, op.rs1, 0.U)
     val rs2      = Mux(hit, op.rs2, 0.U)
     val cmpZero  = Mux(hit, op.rs2IsZero || (rs2 === 0.U), false.B)
-    // Zero-lag intra-block static producer lineage when available, or rollback-safe a0Lineage for x10.
-    val p1       = Mux(hit && op.hasIntra1, op.intraProd1, Mux(hit && rs1 === 10.U, regProd(10), 0.U(16.W)))
-    val p2       = Mux(hit && op.hasIntra2, op.intraProd2, Mux(hit && rs2 === 10.U, regProd(10), 0.U(16.W)))
-    val slt1     = Mux(hit && op.hasIntra1, op.intraSlt1, rvSltMask(rs1))
-    val slt2     = Mux(hit && op.hasIntra2, op.intraSlt2, rvSltMask(rs2))
+    // Zero-lag intra-block static lineage OR zero-lag BPU-side speculative cross-block PPU masks (stepped via bsscSram)
+    val load1    = Mux(op.hasIntra1, op.intraProd1(15) || op.intraProd1(14), specLoadMask(rs1))
+    val load2    = Mux(op.hasIntra2, op.intraProd2(15) || op.intraProd2(14), specLoadMask(rs2))
+    val slt1     = Mux(op.hasIntra1, op.intraSlt1, specSltMask(rs1))
+    val slt2     = Mux(op.hasIntra2, op.intraSlt2, specSltMask(rs2))
+    val ret1     = Mux(op.hasIntra1, op.intraProd1(13), specRetMask(rs1))
+    val ret2     = Mux(op.hasIntra2, op.intraProd2(13), specRetMask(rs2))
+    val crossDep = hit && (
+      (!op.hasIntra1 && (rs1 =/= 0.U) && (specLoadMask(rs1) || specSltMask(rs1) || specRetMask(rs1))) ||
+      (!cmpZero && !op.hasIntra2 && (rs2 =/= 0.U) && (specLoadMask(rs2) || specSltMask(rs2) || specRetMask(rs2)))
+    )
     val sltSrc   = hit && (slt1 || (!cmpZero && slt2))
-    val spRel    = hit && (rs1 === 2.U || rs1 === 8.U || p1(12, 11) === 1.U)
+    val spRel    = hit && (rs1 === 2.U || rs1 === 8.U || (op.hasIntra1 && op.intraProd1(12, 11) === 1.U))
     val argSrc   = hit && ((rs1 >= 10.U && rs1 <= 17.U) || (!cmpZero && rs2 >= 10.U && rs2 <= 17.U))
-    val retDep   = hit && (rs1 === 10.U || p1(13) || (!cmpZero && p2(13)))
-    val loadDep  = hit && (p1(15) || p1(14) || (!cmpZero && (p2(15) || p2(14))))
-    val loadLoad = hit && !cmpZero && (p1(15) || p1(14)) && (p2(15) || p2(14))
-    val abi16    = Cat(sltSrc, spRel, argSrc, retDep, loadDep, loadLoad, cmpZero, hit, rs1(3, 0), rs2(3, 0))
-    val flow16   = Cat(p1(12, 9), p2(12, 9), p1(7, 4), p2(7, 4))
-    val sig16    = Cat(p1(8, 1), p2(8, 1))
-    Cat(ghist16, abi16, flow16, sig16)
+    val retDep   = hit && (rs1 === 10.U || ret1 || (!cmpZero && ret2))
+    val loadDep  = hit && (load1 || (!cmpZero && load2))
+    val loadLoad = hit && !cmpZero && load1 && load2
+    val prodKind = Mux(op.hasIntra1, op.intraProd1(10, 9), Mux(load1, 3.U(2.W), Mux(slt1, 2.U(2.W), 0.U(2.W))))
+    val feat16   = Cat(ghist4, sltSrc, spRel, argSrc, retDep, loadDep, loadLoad, cmpZero, crossDep, rs1(1, 0) ^ rs2(1, 0), prodKind)
+    (feat16, crossDep)
   }
 
   private val s1_brOpHits = VecInit((0 until SpeGehlWays).map { w =>
     s1_brOps(w).valid && s1_brOps(w).tag === s1_brOpTag
   })
+  private val s1_semPacked = (0 until SpeGehlWays).map { w =>
+    packSemanticFeat(s1_brOps(w), s1_brOpHits(w), s1_ghrTail(3, 0))
+  }
   private val s1_semFeats = VecInit((0 until SpeGehlWays).map { w =>
-    Mux(s1_brOpHits(w), packSemanticFeat(s1_brOps(w), true.B, s1_ghrTail(15, 0)), 0.U(64.W))
+    Mux(s1_brOpHits(w), s1_semPacked(w)._1, 0.U(16.W))
   })
-  private val s1_mergedSemFeat = Mux(s1_brOpHits.asUInt.orR, PriorityMux(s1_brOpHits, s1_semFeats), 0.U(64.W))
+  private val s1_crossDepAny   = VecInit(s1_semPacked.map(_._2)).asUInt.orR
+  private val s1_mergedSemFeat = Mux(s1_brOpHits.asUInt.orR, PriorityMux(s1_brOpHits, s1_semFeats), 0.U(16.W))
   private val s2_brOpHitMask   = RegEnable(s1_brOpHits.asUInt, 0.U(SpeGehlWays.W), s1_fire)
+  private val s2_crossDepAny   = RegEnable(s1_crossDepAny, false.B, s1_fire)
 
   io.toSc.enable            := io.enable
   io.toSc.s0_crcuFlowFeat   := s0_crcuFlowFeat
@@ -560,4 +668,7 @@ class SemantageSpe(implicit p: Parameters)
   XSPerfAccumulate("semantage_spe_ret_a0_taint", io.fromIfu.fire && io.enable && ifuHasRet)
   XSPerfAccumulate("semantage_spe_brop_write", io.fromIfu.fire && io.enable && brOpWriteMask.asUInt.orR)
   XSPerfAccumulate("semantage_spe_brop_hit", s2_fire && s2_brOpHitMask.orR)
+  XSPerfAccumulate("semantage_spe_bssc_write", bsscWriteValid && io.enable)
+  XSPerfAccumulate("semantage_spe_bssc_hit", s2_fire && s2_bsscHit)
+  XSPerfAccumulate("semantage_spe_crossblk_dep", s2_fire && s2_crossDepAny)
 }

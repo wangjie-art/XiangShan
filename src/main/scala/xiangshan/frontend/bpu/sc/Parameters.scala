@@ -35,8 +35,8 @@ case class ScParameters(
     ),
     ImliTableInfo:       ScTableInfo = new ScTableInfo(128, 8),
     BiasTableInfo:       ScTableInfo = new ScTableInfo(128, 0),
-    SemCrcuTableInfo:    ScTableInfo = new ScTableInfo(128, 64), // Phase 4fix11a: Native Semantic-SC CRCU+IFFU table
-    SemPpuTableInfo:     ScTableInfo = new ScTableInfo(128, 64), // Phase 4fix11a: Native Semantic-SC PPU provenance table
+    SemCrcuTableInfo:    ScTableInfo = new ScTableInfo(256, 16), // Phase 4fix12a: 256-set (8b idx) x 16b low-entropy CRCU+IFFU table
+    SemPpuTableInfo:     ScTableInfo = new ScTableInfo(256, 16), // Phase 4fix12a: 256-set (8b idx) x 16b zero-lag cross-block PPU table
     NumWays:             Int = 8,
     BiasUseTageBitWidth: Int = 2,    // use tage_taken as index bits
     PathEnable:          Boolean = true,
@@ -94,8 +94,10 @@ trait HasScParameters extends HasBpuParameters {
   // If tage LowConf, the totalSum should be at least NumTables + 5, Threshold should be (NumTables + 5) << 6(threshold >> 3 + lowConf threshold >> 3)
   // The value of ctr saturation is 63.
   // If all ctrs are saturated, the corresponding Threshold should be (NumTables * 63) << 4(threshold >> 3 + highConf threshold >> 1)
-  def NumTables:     Int = NumPathTables + NumGlobalTables + NumBiasTable + NumBWTables + NumImliTable + NumSemTables
-  def MinThreshold:  Int = (NumTables + 5) << 6
+  def NumBaseTables: Int = NumPathTables + NumGlobalTables + NumBiasTable + NumBWTables + NumImliTable
+  def NumTables:     Int = NumBaseTables + NumSemTables
+  // Keep MinThreshold anchored to the 8 always-active base tables so inactive semantic tables never over-throttle SC
+  def MinThreshold:  Int = (NumBaseTables + 5) << 6
   def MaxThreshold:  Int = min((NumTables * 63) << 4, (1 << ThresholdWidth) - 1)
   def ThresholdInit: Int = scParameters.ThresholdInit
   require(
