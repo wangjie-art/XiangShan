@@ -24,10 +24,9 @@ case class MicroTageParameters(
     // TODO: The length of the Tag and its alias status will need to be adjusted later. The same applies to the number of items.
     TableInfos: Seq[MicroTageInfo] = Seq(
       new MicroTageInfo(512, 5, 5, 8),
-      new MicroTageInfo(512, 9, 8, 8)
-      // Phase 4fix10a: restore baseline 2-table MicroTage (4 tables caused S1 Abtb 0.148% vs 0.135% cold-alloc/8b-tag aliasing)
-      // new MicroTageInfo(512, 12, 8, 8),
-      // new MicroTageInfo(512, 16, 8, 8)
+      new MicroTageInfo(512, 9, 8, 8),
+      new MicroTageInfo(512, 12, 8, 8),
+      new MicroTageInfo(512, 16, 8, 8)
     ),
     TakenCtrWidth:       Int = 3,
     LowTickWidth:        Int = 7,

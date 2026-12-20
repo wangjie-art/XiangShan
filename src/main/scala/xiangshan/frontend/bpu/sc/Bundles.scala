@@ -77,14 +77,21 @@ class ScMeta(implicit p: Parameters) extends ScBundle with HasScParameters {
   val tagePredValid:   Vec[Bool] = Vec(NumBtbResultEntries, Bool())
   val useScPred:       Vec[Bool] = Vec(NumBtbResultEntries, Bool())
   val sumAboveThres:   Vec[Bool] = Vec(NumBtbResultEntries, Bool())
+  // Phase 4fix11a: Native Semantic-SC (CRCU+IFFU & PPU) training metadata
+  val semCrcuValid:   Bool = Bool()
+  val semCrcuIdx:     UInt = UInt(log2Ceil(SemCrcuTableInfo.NumSets).W)
+  val semPpuIdx:      UInt = UInt(log2Ceil(SemPpuTableInfo.NumSets).W)
+  val semBrOpHitMask: UInt = UInt(NumWays.W)
 
   // for debug
-  val debug_scPathTakenVec:   Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
-  val debug_scGlobalTakenVec: Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
-  val debug_scBWTakenVec:     Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
-  val debug_scImliTakenVec:   Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
-  val debug_scBiasTakenVec:   Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
-  val debug_scNoSpeTakenVec:  Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
+  val debug_scPathTakenVec:    Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
+  val debug_scGlobalTakenVec:  Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
+  val debug_scBWTakenVec:      Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
+  val debug_scImliTakenVec:    Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
+  val debug_scBiasTakenVec:    Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
+  val debug_scSemCrcuTakenVec: Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
+  val debug_scSemPpuTakenVec:  Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
+  val debug_scNoSpeTakenVec:   Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))
   val debug_predPathIdx: Option[MixedVec[UInt]] =
     Some(MixedVec(PathTableInfos.map(info => UInt(log2Ceil(info.NumSets).W))))
   val debug_predGlobalIdx: Option[MixedVec[UInt]] =

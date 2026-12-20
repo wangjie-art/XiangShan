@@ -306,7 +306,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper with Ha
   sc.io.imli                := commonHR.io.s0_imli
   sc.io.trainFoldedPathHist := phr.io.trainFoldedPhr
   sc.io.commonHR            := commonHR.io.s0_commonHR
-  sc.io.fromSpePercsum      := semantageSpe.io.s2_wayPercsum
+  sc.io.fromSpe             := semantageSpe.io.toSc
 
   s3_flush := redirect.valid
   s2_flush := s3_flush || s3_override

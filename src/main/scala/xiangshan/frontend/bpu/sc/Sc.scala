@@ -20,10 +20,12 @@ import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import scala.math.min
 import utility.ChiselDB
+import utility.DataHoldBypass
 import utility.ParallelSingedExpandingAdd
 import utility.XSError
 import utility.XSPerfAccumulate
 import utility.XSPerfSeqAccumulate
+import utility.sram.SRAMTemplate
 import xiangshan.frontend.bpu.BasePredictor
 import xiangshan.frontend.bpu.BasePredictorIO
 import xiangshan.frontend.bpu.FoldedHistoryInfo
@@ -32,6 +34,7 @@ import xiangshan.frontend.bpu.SaturateCounter
 import xiangshan.frontend.bpu.ScTableInfo
 import xiangshan.frontend.bpu.history.commonhr.CommonHREntry
 import xiangshan.frontend.bpu.history.phr.PhrAllFoldedHistories
+import xiangshan.frontend.bpu.semantage.SpeToScIO
 import xiangshan.frontend.bpu.tage.{TakenCounter => TageTakenCounter}
 
 /**
@@ -47,7 +50,7 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     val imli:                UInt                  = Input(UInt(ImliHistoryLength.W))
     val commonHR:            CommonHREntry         = Input(new CommonHREntry())
     val trainFoldedPathHist: PhrAllFoldedHistories = Input(new PhrAllFoldedHistories(AllFoldedHistoryInfo))
-    val fromSpePercsum:      Vec[SInt]             = Input(Vec(NumWays, SInt(11.W)))
+    val fromSpe:             SpeToScIO             = Input(new SpeToScIO)
     val scTakenMask:         Vec[Bool]             = Output(Vec(NumBtbResultEntries, Bool()))
     val scUsed:              Vec[Bool]             = Output(Vec(NumBtbResultEntries, Bool()))
     val meta:                ScMeta                = Output(new ScMeta())
@@ -90,14 +93,53 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
       override protected def TableInfo: ScTableInfo = BiasTableInfo
     })
 
+  // Phase 4fix11a: Native Semantic-SC tables (first-class 1:1 citizens in SC summation & synchronous training)
+  private val semCrcuTable =
+    Module(new ScTable(SemCrcuTableInfo.NumSets, NumWays, "semCrcuTable", 0) with CommonTableHelper {
+      override protected def TableInfo: ScTableInfo = SemCrcuTableInfo
+    })
+  private val semPpuPredSram = Seq.tabulate(NumBanks) { b =>
+    Module(new SRAMTemplate(
+      new ScEntry(),
+      set = SemPpuTableInfo.NumSets,
+      way = NumWays,
+      singlePort = false,
+      shouldReset = true,
+      holdRead = true,
+      bypassWrite = true,
+      withClockGate = true,
+      hasMbist = hasMbist,
+      hasSramCtl = hasSramCtl,
+      suffix = Option(s"bpu_sc_semPpuPred_b$b")
+    ))
+  }
+  private val semPpuTrainSram = Seq.tabulate(NumBanks) { b =>
+    Module(new SRAMTemplate(
+      new ScEntry(),
+      set = SemPpuTableInfo.NumSets,
+      way = NumWays,
+      singlePort = false,
+      shouldReset = true,
+      holdRead = true,
+      bypassWrite = true,
+      withClockGate = true,
+      hasMbist = hasMbist,
+      hasSramCtl = hasSramCtl,
+      suffix = Option(s"bpu_sc_semPpuTrain_b$b")
+    ))
+  }
+
   private val scThreshold = RegInit(VecInit.tabulate(NumWays)(_ => ThresholdCounter.Init))
 
   io.sramResetDone := (
     pathTable.map(_.io.sramResetDone) ++
       globalTable.map(_.io.sramResetDone) ++
-      bwTable.map(_.io.sramResetDone) :+
+      bwTable.map(_.io.sramResetDone) ++
+      semPpuPredSram.map(_.io.resetDone) ++
+      semPpuTrainSram.map(_.io.resetDone) :+
       imliTable.io.sramResetDone :+
-      biasTable.io.sramResetDone
+      biasTable.io.sramResetDone :+
+      semCrcuTable.io.sramResetDone
   ).reduce(_ && _)
 
   /*
@@ -169,11 +211,23 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   biasTable.io.predictReadReq.bits.setIdx   := s0_biasIdx
   biasTable.io.predictReadReq.bits.bankMask := s0_bankMask
 
+  private val s0_semCrcuValid = SemEnable.B && io.fromSpe.enable && io.fromSpe.s0_hasCrcuFlowCtx
+  private val s0_semCrcuIdx   = semCrcuTable.getTableIdx(s0_startPc, io.fromSpe.s0_crcuFlowFeat)
+  private val s1_semCrcuValid = RegEnable(s0_semCrcuValid, false.B, s0_fire)
+  private val s2_semCrcuValid = RegEnable(s1_semCrcuValid, false.B, s1_fire)
+  private val s1_semCrcuIdx   = RegEnable(s0_semCrcuIdx, s0_fire)
+  private val s2_semCrcuIdx   = RegEnable(s1_semCrcuIdx, s1_fire)
+
+  semCrcuTable.io.predictReadReq.valid         := s0_fire && s0_semCrcuValid
+  semCrcuTable.io.predictReadReq.bits.setIdx   := s0_semCrcuIdx
+  semCrcuTable.io.predictReadReq.bits.bankMask := s0_bankMask
+
   /*
    *  predict pipeline stage 1
    *  calculate each ctr's percsum
    */
-  private val s1_startPc = RegEnable(s0_startPc, s0_fire)
+  private val s1_startPc  = RegEnable(s0_startPc, s0_fire)
+  private val s1_bankMask = RegEnable(s0_bankMask, s0_fire)
   private val s1_pathResp = Mux(
     PathEnable.B,
     VecInit(pathTable.map(_.io.predictReadResp)),
@@ -217,6 +271,18 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
 
   private val s1_imliPercsum = VecInit(s1_imliResp.map(entry => getPercsum(entry.ctr.value)))
   private val s1_biasPercsum = VecInit(s1_biasResp.map(entry => getPercsum(entry.ctr.value)))
+  private val s1_semCrcuPercsum = VecInit(semCrcuTable.io.predictReadResp.map { entry =>
+    Mux(s1_semCrcuValid, getPercsum(entry.ctr.value), 0.S((CtrWidth + 1).W))
+  })
+
+  // S1: Read native Semantic-SC PPU provenance table using zero-lag BrOpCache feature (no extra t0_bankConflict)
+  private val s1_semBrOpHitMask = Mux(SemEnable.B && io.fromSpe.enable, io.fromSpe.s1_brOpHitMask, 0.U(NumWays.W))
+  private val s1_semPpuValid    = s1_semBrOpHitMask.orR
+  private val s1_semPpuIdx      = semCrcuTable.getTableIdx(s1_startPc, io.fromSpe.s1_ppuFeat)
+  semPpuPredSram.zipWithIndex.foreach { case (bank, bankIdx) =>
+    bank.io.r.req.valid       := s1_fire && s1_semPpuValid && s1_bankMask(bankIdx)
+    bank.io.r.req.bits.setIdx := s1_semPpuIdx
+  }
 
   /*
    *  predict pipeline stage 2
@@ -226,19 +292,32 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
 
   private val s2_biasPercsum = VecInit(s1_biasPercsum.map(RegEnable(_, s1_fire)))
 
-  private val s2_bwPercsum     = VecInit(s1_bwPercsum.map(RegEnable(_, s1_fire)))
-  private val s2_imliPercsum   = VecInit(s1_imliPercsum.map(RegEnable(_, s1_fire)))
-  private val s2_pathPercsum   = VecInit(s1_pathPercsum.map(RegEnable(_, s1_fire)))
-  private val s2_globalPercsum = VecInit(s1_globalPercsum.map(RegEnable(_, s1_fire)))
+  private val s2_bwPercsum      = VecInit(s1_bwPercsum.map(RegEnable(_, s1_fire)))
+  private val s2_imliPercsum    = VecInit(s1_imliPercsum.map(RegEnable(_, s1_fire)))
+  private val s2_pathPercsum    = VecInit(s1_pathPercsum.map(RegEnable(_, s1_fire)))
+  private val s2_globalPercsum  = VecInit(s1_globalPercsum.map(RegEnable(_, s1_fire)))
+  private val s2_semCrcuPercsum = VecInit(s1_semCrcuPercsum.map(RegEnable(_, s1_fire)))
 
-  // Fuse unbiased SEMANTAGE SPE (PPU + NOS CRCU v2 + IFFU) semantic perception sum into SC S2->S3 fusion tree
-  // Phase 4fix10b: Calibrated 0.5x zero-deadzone fusion (s >> 1, clamp [-32, +31]) for 3x512 RMW SPE tables
-  private val s2_speScaledPercsum = VecInit(io.fromSpePercsum.map { s =>
-    val scaled = (s >> 1).asSInt
-    Mux(scaled > 31.S, 31.S(9.W), Mux(scaled < -32.S, -32.S(9.W), scaled(8, 0).asSInt))
-  })
-  private val s2_mergePercsum     = Seq(s2_pathPercsum, s2_globalPercsum, s2_bwPercsum, s2_imliPercsum, s2_speScaledPercsum)
-  private val s2_sumPercsum       = VecInit.tabulate(NumWays)(j => ParallelSingedExpandingAdd(s2_mergePercsum.map(_(j))))
+  private val s2_semBankMask    = RegEnable(s1_bankMask, s1_fire)
+  private val s2_semBrOpHitMask = RegEnable(s1_semBrOpHitMask, 0.U(NumWays.W), s1_fire)
+  private val s2_semPpuIdx      = RegEnable(s1_semPpuIdx, s1_fire)
+  private val s2_semPpuResp = DataHoldBypass(
+    Mux1H(s2_semBankMask, semPpuPredSram.map(_.io.r.resp.data)),
+    RegNext(s1_fire && s1_semPpuValid, init = false.B)
+  )
+  private val s2_semPpuPercsum = VecInit.tabulate(NumWays) { w =>
+    Mux(s2_semBrOpHitMask(w), getPercsum(s2_semPpuResp(w).ctr.value), 0.S((CtrWidth + 1).W))
+  }
+
+  private val s2_mergePercsum = Seq(
+    s2_pathPercsum,
+    s2_globalPercsum,
+    s2_bwPercsum,
+    s2_imliPercsum,
+    s2_semCrcuPercsum,
+    s2_semPpuPercsum
+  )
+  private val s2_sumPercsum = VecInit.tabulate(NumWays)(j => ParallelSingedExpandingAdd(s2_mergePercsum.map(_(j))))
 
   private val s2_mbtbResult        = io.mbtbResult
   private val s2_providerTakenMask = VecInit(io.providerTakenCtrs.map(_.bits.isPositive))
@@ -259,11 +338,13 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
       biasIdx
   }
 
-  private val s2_pathPred   = s2_wayIdx.map(wayIdx => s2_pathPercsum(wayIdx) >= 0.S)       // for performance counter
-  private val s2_globalPred = s2_wayIdx.map(wayIdx => s2_globalPercsum(wayIdx) >= 0.S)     // for performance counter
-  private val s2_bwPred     = s2_wayIdx.map(wayIdx => s2_bwPercsum(wayIdx) >= 0.S)         // for performance counter
-  private val s2_imliPred   = s2_wayIdx.map(wayIdx => s2_imliPercsum(wayIdx) >= 0.S)       // for performance counter
-  private val s2_biasPred   = s2_biasWayIdx.map(biasIdx => s2_biasPercsum(biasIdx) >= 0.S) // for performance counter
+  private val s2_pathPred    = s2_wayIdx.map(wayIdx => s2_pathPercsum(wayIdx) >= 0.S)       // for performance counter
+  private val s2_globalPred  = s2_wayIdx.map(wayIdx => s2_globalPercsum(wayIdx) >= 0.S)     // for performance counter
+  private val s2_bwPred      = s2_wayIdx.map(wayIdx => s2_bwPercsum(wayIdx) >= 0.S)         // for performance counter
+  private val s2_imliPred    = s2_wayIdx.map(wayIdx => s2_imliPercsum(wayIdx) >= 0.S)       // for performance counter
+  private val s2_biasPred    = s2_biasWayIdx.map(biasIdx => s2_biasPercsum(biasIdx) >= 0.S) // for performance counter
+  private val s2_semCrcuPred = s2_wayIdx.map(wayIdx => s2_semCrcuPercsum(wayIdx) >= 0.S)    // for performance counter
+  private val s2_semPpuPred  = s2_wayIdx.map(wayIdx => s2_semPpuPercsum(wayIdx) >= 0.S)     // for performance counter
 
   private val s2_totalPercsumAll = VecInit(s2_biasPercsum.zipWithIndex.map {
     case (biasPercsum, wayIdx) =>
@@ -284,7 +365,7 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     s2_totalPercsumAll(wayIdx)(lowBits)
   })
   private val s2_noSpePred = VecInit(s2_totalPercsum.zip(s2_wayIdx).map { case (tot, wayIdx) =>
-    (tot -& s2_speScaledPercsum(wayIdx)) >= 0.S
+    (tot -& (s2_semCrcuPercsum(wayIdx) +& s2_semPpuPercsum(wayIdx))) >= 0.S
   })
 
   private val s2_sumAboveThresholdShift1 = VecInit(s2_wayIdx.zip(s2_biasIdxLowBits).map { case (wayIdx, lowBits) =>
@@ -340,19 +421,25 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
 
   io.meta.scBiasLowerBits := RegEnable(s2_biasIdxLowBits, s2_fire)
 
-  io.meta.scPred        := RegEnable(s2_scPred, s2_fire)
-  io.meta.tagePred      := RegEnable(s2_providerTakenMask, s2_fire)
-  io.meta.tageCtr       := RegEnable(VecInit(s2_providerCtr.map(_.value)), s2_fire)
-  io.meta.tagePredValid := RegEnable(s2_providerValid, s2_fire)
-  io.meta.useScPred     := RegEnable(s2_useScPred, s2_fire)
-  io.meta.sumAboveThres := RegEnable(s2_sumAboveThres, s2_fire)
+  io.meta.scPred         := RegEnable(s2_scPred, s2_fire)
+  io.meta.tagePred       := RegEnable(s2_providerTakenMask, s2_fire)
+  io.meta.tageCtr        := RegEnable(VecInit(s2_providerCtr.map(_.value)), s2_fire)
+  io.meta.tagePredValid  := RegEnable(s2_providerValid, s2_fire)
+  io.meta.useScPred      := RegEnable(s2_useScPred, s2_fire)
+  io.meta.sumAboveThres  := RegEnable(s2_sumAboveThres, s2_fire)
+  io.meta.semCrcuValid   := RegEnable(s2_semCrcuValid, false.B, s2_fire)
+  io.meta.semCrcuIdx     := RegEnable(s2_semCrcuIdx, s2_fire)
+  io.meta.semPpuIdx      := RegEnable(s2_semPpuIdx, s2_fire)
+  io.meta.semBrOpHitMask := RegEnable(s2_semBrOpHitMask, 0.U(NumWays.W), s2_fire)
 
-  io.meta.debug_scPathTakenVec.get   := VecInit(s2_pathPred.map(RegEnable(_, s2_fire))) // for performance counter
-  io.meta.debug_scGlobalTakenVec.get := VecInit(s2_globalPred.map(RegEnable(_, s2_fire)))
-  io.meta.debug_scBWTakenVec.get     := VecInit(s2_bwPred.map(RegEnable(_, s2_fire)))
-  io.meta.debug_scImliTakenVec.get   := VecInit(s2_imliPred.map(RegEnable(_, s2_fire)))
-  io.meta.debug_scBiasTakenVec.get   := VecInit(s2_biasPred.map(RegEnable(_, s2_fire)))
-  io.meta.debug_scNoSpeTakenVec.get  := VecInit(s2_noSpePred.map(RegEnable(_, s2_fire)))
+  io.meta.debug_scPathTakenVec.get    := VecInit(s2_pathPred.map(RegEnable(_, s2_fire))) // for performance counter
+  io.meta.debug_scGlobalTakenVec.get  := VecInit(s2_globalPred.map(RegEnable(_, s2_fire)))
+  io.meta.debug_scBWTakenVec.get      := VecInit(s2_bwPred.map(RegEnable(_, s2_fire)))
+  io.meta.debug_scImliTakenVec.get    := VecInit(s2_imliPred.map(RegEnable(_, s2_fire)))
+  io.meta.debug_scBiasTakenVec.get    := VecInit(s2_biasPred.map(RegEnable(_, s2_fire)))
+  io.meta.debug_scSemCrcuTakenVec.get := VecInit(s2_semCrcuPred.map(RegEnable(_, s2_fire)))
+  io.meta.debug_scSemPpuTakenVec.get  := VecInit(s2_semPpuPred.map(RegEnable(_, s2_fire)))
+  io.meta.debug_scNoSpeTakenVec.get   := VecInit(s2_noSpePred.map(RegEnable(_, s2_fire)))
 
   io.meta.debug_predPathIdx.get   := RegEnable(MixedVecInit(s2_pathIdx), s2_fire) // for debug
   io.meta.debug_predGlobalIdx.get := RegEnable(MixedVecInit(s2_globalIdx), s2_fire)
@@ -433,8 +520,30 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   biasTable.io.trainReadReq.bits.setIdx   := t0_biasIdx
   biasTable.io.trainReadReq.bits.bankMask := t0_bankMask
 
+  private val t0_semCrcuValid   = t0_meta.semCrcuValid && SemEnable.B
+  private val t0_semCrcuIdx     = t0_meta.semCrcuIdx
+  private val t0_semPpuIdx      = t0_meta.semPpuIdx
+  private val t0_semBrOpHitMask = t0_meta.semBrOpHitMask
+  private val t0_semPpuValid    = t0_semBrOpHitMask.orR && SemEnable.B
+
+  semCrcuTable.io.trainReadReq.valid         := t0_fire && t0_needWrite && t0_semCrcuValid
+  semCrcuTable.io.trainReadReq.bits.setIdx   := t0_semCrcuIdx
+  semCrcuTable.io.trainReadReq.bits.bankMask := t0_bankMask
+
+  semPpuTrainSram.zipWithIndex.foreach { case (bank, bankIdx) =>
+    bank.io.r.req.valid       := t0_fire && t0_needWrite && t0_semPpuValid && t0_bankMask(bankIdx)
+    bank.io.r.req.bits.setIdx := t0_semPpuIdx
+  }
+
   dontTouch(t0_bankConflict)
   XSPerfAccumulate("t0_writeConflict", t0_bankConflict)
+
+  // Forward-declared T2->T1 bypass wires for semPpuTrainSram same-bank/same-set RAW hazard
+  private val t2_semPpuFwdValid    = Wire(Bool())
+  private val t2_semPpuFwdBankMask = Wire(UInt(NumBanks.W))
+  private val t2_semPpuFwdSetIdx   = Wire(UInt(log2Ceil(SemPpuTableInfo.NumSets).W))
+  private val t2_semPpuFwdWayMask  = Wire(Vec(NumWays, Bool()))
+  private val t2_semPpuFwdEntries  = Wire(Vec(NumWays, new ScEntry()))
 
   /*
    *  train pipeline stage 1
@@ -449,9 +558,14 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val t1_pathSetIdx   = RegEnable(VecInit(t0_pathIdx), t0_fire)
   private val t1_globalSetIdx = RegEnable(VecInit(t0_globalIdx), t0_fire)
 
-  private val t1_bwSetIdx   = RegEnable(VecInit(t0_bwIdx), t0_fire)
-  private val t1_imliSetIdx = RegEnable(t0_imliIdx, t0_fire)
-  private val t1_biasSetIdx = RegEnable(t0_biasIdx, t0_fire)
+  private val t1_bwSetIdx       = RegEnable(VecInit(t0_bwIdx), t0_fire)
+  private val t1_imliSetIdx     = RegEnable(t0_imliIdx, t0_fire)
+  private val t1_biasSetIdx     = RegEnable(t0_biasIdx, t0_fire)
+  private val t1_semCrcuValid   = RegEnable(t0_semCrcuValid, false.B, t0_fire)
+  private val t1_semCrcuSetIdx  = RegEnable(t0_semCrcuIdx, t0_fire)
+  private val t1_semPpuValid    = RegEnable(t0_semPpuValid, false.B, t0_fire)
+  private val t1_semPpuSetIdx   = RegEnable(t0_semPpuIdx, t0_fire)
+  private val t1_semBrOpHitMask = RegEnable(t0_semBrOpHitMask, 0.U(NumWays.W), t0_fire)
 
   private val t1_oldPathEntries = Mux(
     PathEnable.B,
@@ -478,6 +592,22 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     biasTable.io.trainReadResp,
     VecInit.fill(BiasTableNumWays)(0.U.asTypeOf(new ScEntry()))
   )
+  private val t1_oldSemCrcuEntries = Mux(
+    t1_semCrcuValid,
+    semCrcuTable.io.trainReadResp,
+    VecInit.fill(NumWays)(0.U.asTypeOf(new ScEntry()))
+  )
+  private val t1_semPpuRawEntries = Mux1H(t1_bankMask, semPpuTrainSram.map(_.io.r.resp.data))
+  private val t1_semPpuFwdHit = t2_semPpuFwdValid &&
+    (t2_semPpuFwdBankMask === t1_bankMask) &&
+    (t2_semPpuFwdSetIdx === t1_semPpuSetIdx)
+  private val t1_oldSemPpuEntries = VecInit.tabulate(NumWays) { w =>
+    Mux(
+      t1_semPpuValid,
+      Mux(t1_semPpuFwdHit && t2_semPpuFwdWayMask(w), t2_semPpuFwdEntries(w), t1_semPpuRawEntries(w)),
+      0.U.asTypeOf(new ScEntry())
+    )
+  }
   private val t1_oldBiasLowBits = RegEnable(t0_meta.scBiasLowerBits, t0_fire)
 
   private val t1_branchesWayIdxVec   = VecInit(t1_branches.map(b => getWayIdx(b.bits.cfiPosition)))
@@ -586,6 +716,24 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     t1_meta
   )
 
+  private val t1_writeSemCrcuEntryVec = updateEntry(
+    t1_oldSemCrcuEntries,
+    t1_writeValidVec,
+    t1_writeTakenVec,
+    t1_branchesWayIdxVec,
+    t1_branchesScIdxVec,
+    t1_meta
+  )
+
+  private val t1_writeSemPpuEntryVec = updateEntry(
+    t1_oldSemPpuEntries,
+    t1_writeValidVec,
+    t1_writeTakenVec,
+    t1_branchesWayIdxVec,
+    t1_branchesScIdxVec,
+    t1_meta
+  )
+
   // calculate bias table new entries and wayMask
   private val t1_writeBiasEntryVec = WireInit(VecInit.fill(BiasTableNumWays)(0.U.asTypeOf(new ScEntry())))
 
@@ -623,24 +771,33 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   /*
    *  train pipeline stage 2
    */
-  private val t2_writeValid          = RegNext(t1_writeValid, false.B)
-  private val t2_bankMask            = RegEnable(t1_bankMask, t1_fire)
-  private val t2_pathSetIdx          = RegEnable(t1_pathSetIdx, t1_fire)
-  private val t2_globalSetIdx        = RegEnable(t1_globalSetIdx, t1_fire)
-  private val t2_bwSetIdx            = RegEnable(t1_bwSetIdx, t1_fire)
-  private val t2_imliSetIdx          = RegEnable(t1_imliSetIdx, t1_fire)
-  private val t2_biasSetIdx          = RegEnable(t1_biasSetIdx, t1_fire)
-  private val t2_commonHR            = RegEnable(t1_commonHR, t1_fire)
-  private val t2_oldPathEntries      = RegEnable(t1_oldPathEntries, t1_fire)
-  private val t2_oldGlobalEntries    = RegEnable(t1_oldGlobalEntries, t1_fire)
-  private val t2_oldBWEntries        = RegEnable(t1_oldBWEntries, t1_fire)
-  private val t2_oldImliEntries      = RegEnable(t1_oldImliEntries, t1_fire)
-  private val t2_oldBiasEntries      = RegEnable(t1_oldBiasEntries, t1_fire)
-  private val t2_writePathEntryVec   = RegEnable(t1_writePathEntryVec, t1_fire)
-  private val t2_writeGlobalEntryVec = RegEnable(t1_writeGlobalEntryVec, t1_fire)
-  private val t2_writeBWEntryVec     = RegEnable(t1_writeBWEntryVec, t1_fire)
-  private val t2_writeBiasEntryVec   = RegEnable(t1_writeBiasEntryVec, t1_fire)
-  private val t2_writeImliEntryVec   = RegEnable(t1_writeImliEntryVec, t1_fire)
+  private val t2_writeValid           = RegNext(t1_writeValid, false.B)
+  private val t2_bankMask             = RegEnable(t1_bankMask, t1_fire)
+  private val t2_pathSetIdx           = RegEnable(t1_pathSetIdx, t1_fire)
+  private val t2_globalSetIdx         = RegEnable(t1_globalSetIdx, t1_fire)
+  private val t2_bwSetIdx             = RegEnable(t1_bwSetIdx, t1_fire)
+  private val t2_imliSetIdx           = RegEnable(t1_imliSetIdx, t1_fire)
+  private val t2_biasSetIdx           = RegEnable(t1_biasSetIdx, t1_fire)
+  private val t2_semCrcuValid         = RegEnable(t1_semCrcuValid, false.B, t1_fire)
+  private val t2_semCrcuSetIdx        = RegEnable(t1_semCrcuSetIdx, t1_fire)
+  private val t2_semPpuValid          = RegEnable(t1_semPpuValid, false.B, t1_fire)
+  private val t2_semPpuSetIdx         = RegEnable(t1_semPpuSetIdx, t1_fire)
+  private val t2_semBrOpHitMask       = RegEnable(t1_semBrOpHitMask, 0.U(NumWays.W), t1_fire)
+  private val t2_commonHR             = RegEnable(t1_commonHR, t1_fire)
+  private val t2_oldPathEntries       = RegEnable(t1_oldPathEntries, t1_fire)
+  private val t2_oldGlobalEntries     = RegEnable(t1_oldGlobalEntries, t1_fire)
+  private val t2_oldBWEntries         = RegEnable(t1_oldBWEntries, t1_fire)
+  private val t2_oldImliEntries       = RegEnable(t1_oldImliEntries, t1_fire)
+  private val t2_oldBiasEntries       = RegEnable(t1_oldBiasEntries, t1_fire)
+  private val t2_oldSemCrcuEntries    = RegEnable(t1_oldSemCrcuEntries, t1_fire)
+  private val t2_oldSemPpuEntries     = RegEnable(t1_oldSemPpuEntries, t1_fire)
+  private val t2_writePathEntryVec    = RegEnable(t1_writePathEntryVec, t1_fire)
+  private val t2_writeGlobalEntryVec  = RegEnable(t1_writeGlobalEntryVec, t1_fire)
+  private val t2_writeBWEntryVec      = RegEnable(t1_writeBWEntryVec, t1_fire)
+  private val t2_writeBiasEntryVec    = RegEnable(t1_writeBiasEntryVec, t1_fire)
+  private val t2_writeImliEntryVec    = RegEnable(t1_writeImliEntryVec, t1_fire)
+  private val t2_writeSemCrcuEntryVec = RegEnable(t1_writeSemCrcuEntryVec, t1_fire)
+  private val t2_writeSemPpuEntryVec  = RegEnable(t1_writeSemPpuEntryVec, t1_fire)
   private val t2_writePathWayMaskVec =
     t2_oldPathEntries.zip(t2_writePathEntryVec).map { case (oldEntries, newEntries) =>
       updateWayMask(oldEntries, newEntries)
@@ -660,7 +817,20 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
         wayMask := true.B
       }
   }
-  private val t2_writeImliWayMask = updateWayMask(t2_oldImliEntries, t2_writeImliEntryVec)
+  private val t2_writeImliWayMask    = updateWayMask(t2_oldImliEntries, t2_writeImliEntryVec)
+  private val t2_writeSemCrcuWayMask = updateWayMask(t2_oldSemCrcuEntries, t2_writeSemCrcuEntryVec)
+  private val t2_writeSemPpuWayMask = VecInit(
+    updateWayMask(t2_oldSemPpuEntries, t2_writeSemPpuEntryVec).zipWithIndex.map { case (m, w) =>
+      m && t2_semBrOpHitMask(w)
+    }
+  )
+
+  // Connect T2->T1 bypass for semPpuTrainSram
+  t2_semPpuFwdValid    := t2_writeValid && t2_semPpuValid
+  t2_semPpuFwdBankMask := t2_bankMask
+  t2_semPpuFwdSetIdx   := t2_semPpuSetIdx
+  t2_semPpuFwdWayMask  := t2_writeSemPpuWayMask
+  t2_semPpuFwdEntries  := t2_writeSemPpuEntryVec
 
   // new entries write back to tables
   pathTable.zip(t2_pathSetIdx).zip(t2_writePathEntryVec).zip(t2_writePathWayMaskVec).foreach {
@@ -702,6 +872,27 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   biasTable.io.update.wayMask  := t2_writeBiasWayMask
   biasTable.io.update.entryVec := t2_writeBiasEntryVec
 
+  semCrcuTable.io.update.valid    := t2_writeValid && t2_semCrcuValid
+  semCrcuTable.io.update.setIdx   := t2_semCrcuSetIdx
+  semCrcuTable.io.update.bankMask := t2_bankMask
+  semCrcuTable.io.update.wayMask  := t2_writeSemCrcuWayMask
+  semCrcuTable.io.update.entryVec := t2_writeSemCrcuEntryVec
+
+  semPpuPredSram.zipWithIndex.foreach { case (bank, bankIdx) =>
+    val wValid = t2_writeValid && t2_semPpuValid && t2_bankMask(bankIdx) && t2_writeSemPpuWayMask.asUInt.orR
+    bank.io.w.req.valid            := wValid
+    bank.io.w.req.bits.setIdx      := t2_semPpuSetIdx
+    bank.io.w.req.bits.waymask.get := t2_writeSemPpuWayMask.asUInt
+    bank.io.w.req.bits.data        := t2_writeSemPpuEntryVec
+  }
+  semPpuTrainSram.zipWithIndex.foreach { case (bank, bankIdx) =>
+    val wValid = t2_writeValid && t2_semPpuValid && t2_bankMask(bankIdx) && t2_writeSemPpuWayMask.asUInt.orR
+    bank.io.w.req.valid            := wValid
+    bank.io.w.req.bits.setIdx      := t2_semPpuSetIdx
+    bank.io.w.req.bits.waymask.get := t2_writeSemPpuWayMask.asUInt
+    bank.io.w.req.bits.data        := t2_writeSemPpuEntryVec
+  }
+
   /*
    *  PerfAccumulate
    */
@@ -722,6 +913,10 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val scImliWrongVec      = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val scBiasCorrectVec    = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val scBiasWrongVec      = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val scSemCrcuCorrectVec = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val scSemCrcuWrongVec   = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val scSemPpuCorrectVec  = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val scSemPpuWrongVec    = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val speFlipScCorrectVec = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val speFlipScWrongVec   = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
 
@@ -753,6 +948,14 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
       scImliWrongVec(branchWayIdx)   := t1_writeTakenVec(i) =/= t1_meta.debug_scImliTakenVec.get(branchWayIdx)
       scBiasCorrectVec(branchWayIdx) := t1_writeTakenVec(i) === t1_meta.debug_scBiasTakenVec.get(branchWayIdx)
       scBiasWrongVec(branchWayIdx)   := t1_writeTakenVec(i) =/= t1_meta.debug_scBiasTakenVec.get(branchWayIdx)
+      scSemCrcuCorrectVec(branchWayIdx) :=
+        (t1_writeTakenVec(i) === t1_meta.debug_scSemCrcuTakenVec.get(branchWayIdx)) && t1_semCrcuValid
+      scSemCrcuWrongVec(branchWayIdx) :=
+        (t1_writeTakenVec(i) =/= t1_meta.debug_scSemCrcuTakenVec.get(branchWayIdx)) && t1_semCrcuValid
+      scSemPpuCorrectVec(branchWayIdx) :=
+        (t1_writeTakenVec(i) === t1_meta.debug_scSemPpuTakenVec.get(branchWayIdx)) && t1_semPpuValid
+      scSemPpuWrongVec(branchWayIdx) :=
+        (t1_writeTakenVec(i) =/= t1_meta.debug_scSemPpuTakenVec.get(branchWayIdx)) && t1_semPpuValid
 
       val speFlippedSc = t1_meta.scPred(branchWayIdx) =/= t1_meta.debug_scNoSpeTakenVec.get(branchWayIdx)
       speFlipScCorrectVec(branchWayIdx) := speFlippedSc && (t1_writeTakenVec(i) === t1_meta.scPred(branchWayIdx))
@@ -846,6 +1049,10 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   XSPerfAccumulate(s"total_sc_imli_wrong", scImliWrongVec.reduce(_ || _))
   XSPerfAccumulate(s"total_sc_bias_correct", scBiasCorrectVec.reduce(_ || _))
   XSPerfAccumulate(s"total_sc_bias_wrong", scBiasWrongVec.reduce(_ || _))
+  XSPerfAccumulate(s"total_sc_sem_crcu_correct", scSemCrcuCorrectVec.reduce(_ || _))
+  XSPerfAccumulate(s"total_sc_sem_crcu_wrong", scSemCrcuWrongVec.reduce(_ || _))
+  XSPerfAccumulate(s"total_sc_sem_ppu_correct", scSemPpuCorrectVec.reduce(_ || _))
+  XSPerfAccumulate(s"total_sc_sem_ppu_wrong", scSemPpuWrongVec.reduce(_ || _))
   XSPerfAccumulate(s"total_spe_flip_sc_correct", speFlipScCorrectVec.reduce(_ || _))
   XSPerfAccumulate(s"total_spe_flip_sc_wrong", speFlipScWrongVec.reduce(_ || _))
 
