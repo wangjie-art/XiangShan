@@ -508,40 +508,12 @@ class SemantageSpe(implicit p: Parameters)
     laneNextSlt  := nextSltBits
   }
 
+  // Phase 4fix10b: Uniformly update regProd/rvSltMask from full laneNextProd on BOTH cold IFU and TC hot-path
+  // (eliminates stale isLoad bits left when TC sideband dropped ALU/ADDI/LUI/JAL register writes).
   when(io.redirect.valid && io.enable) {
     rvSltMask   := io.redirect.bits.meta.spe.rvSltMask
     regProd(10) := io.redirect.bits.meta.spe.a0Lineage
     regProd(0)  := 0.U
-  }.elsewhen(io.fromIfu.fire && io.enable && io.fromIfu.tcHit && io.fromIfu.tcSpe.valid) {
-    // Rev 4.0 Section 12.6: TC-512 Hot-Path Closed-Loop SPE Semantic Summary Sideband Update
-    val tcSpe     = io.fromIfu.tcSpe
-    val blkFp9    = pcFp9(tcSpe.blockStart.toUInt)
-    val foldTaint = tcSpe.callValid && tcSpe.retValid
-    val taintFp9  = Mux(foldTaint, ifuFoldFp(8, 0), callFp0(8, 0))
-    val nextProd  = WireDefault(regProd)
-    val nextSlt   = WireDefault(VecInit(rvSltMask.asBools))
-
-    for (r <- 1 until 32) {
-      val hitLoad = tcSpe.loadRdMask(r)
-      val hitSlt  = tcSpe.sltRdMask(r)
-      val srcKind = if (r == 2 || r == 8) 1.U(2.W) else if (r >= 10 && r <= 17) 2.U(2.W) else 3.U(2.W)
-      when(hitLoad) {
-        nextProd(r) := Cat(true.B, false.B, false.B, srcKind, 3.U(2.W), blkFp9)
-        nextSlt(r)  := false.B
-      }.elsewhen(hitSlt) {
-        nextProd(r) := Cat(false.B, regProd(r)(15) || regProd(r)(14), regProd(r)(13), srcKind, 2.U(2.W), blkFp9)
-        nextSlt(r)  := true.B
-      }
-      if (r == 10) {
-        when(tcSpe.retValid) {
-          nextProd(10) := Cat(false.B, false.B, true.B, 2.U(2.W), 0.U(2.W), taintFp9)
-          nextSlt(10)  := false.B
-        }
-      }
-    }
-    regProd    := nextProd
-    regProd(0) := 0.U
-    rvSltMask  := Cat(nextSlt.reverse)
   }.elsewhen(io.fromIfu.fire && io.enable) {
     regProd    := laneNextProd
     regProd(0) := 0.U
@@ -601,10 +573,57 @@ class SemantageSpe(implicit p: Parameters)
     ))
   }
 
+  // Phase 4fix10b: 1R1W mirror SRAMs for true RMW training (replaces 27,648-FF speSnapByFtq ring; zero predict-train conflict)
+  private val ppuTrainTables = PpuGehlLengths.indices.map { i =>
+    Module(new SRAMTemplate(
+      new SemantageGehlEntry(SpeGehlCtrWidth),
+      set = SpeGehlSets,
+      way = SpeGehlWays,
+      singlePort = false,
+      shouldReset = true,
+      holdRead = true,
+      bypassWrite = true,
+      hasMbist = hasMbist,
+      hasSramCtl = hasSramCtl,
+      suffix = Option(s"semantage_ppu_gehl_train_$i")
+    ))
+  }
+  private val crcuTrainTables = CrcuGehlLengths.indices.map { i =>
+    Module(new SRAMTemplate(
+      new SemantageGehlEntry(SpeGehlCtrWidth),
+      set = SpeGehlSets,
+      way = SpeGehlWays,
+      singlePort = false,
+      shouldReset = true,
+      holdRead = true,
+      bypassWrite = true,
+      hasMbist = hasMbist,
+      hasSramCtl = hasSramCtl,
+      suffix = Option(s"semantage_crcu_gehl_train_$i")
+    ))
+  }
+  private val iffuTrainTables = IffuGehlLengths.indices.map { i =>
+    Module(new SRAMTemplate(
+      new SemantageGehlEntry(SpeGehlCtrWidth),
+      set = SpeGehlSets,
+      way = SpeGehlWays,
+      singlePort = false,
+      shouldReset = true,
+      holdRead = true,
+      bypassWrite = true,
+      hasMbist = hasMbist,
+      hasSramCtl = hasSramCtl,
+      suffix = Option(s"semantage_iffu_gehl_train_$i")
+    ))
+  }
+
   io.sramResetDone := brOpCache.io.resetDone &&
     ppuTables.map(_.io.resetDone).reduce(_ && _) &&
     crcuTables.map(_.io.resetDone).reduce(_ && _) &&
-    iffuTables.map(_.io.resetDone).reduce(_ && _)
+    iffuTables.map(_.io.resetDone).reduce(_ && _) &&
+    ppuTrainTables.map(_.io.resetDone).reduce(_ && _) &&
+    crcuTrainTables.map(_.io.resetDone).reduce(_ && _) &&
+    iffuTrainTables.map(_.io.resetDone).reduce(_ && _)
 
   /* --------------------------------------------------------------------------------------------------------------
      5. Predict Pipeline S0 -> S1 -> S2 (Zero-Bias Symmetric Encoding & BrOpCache-Gated PPU Contribution)
@@ -644,9 +663,10 @@ class SemantageSpe(implicit p: Parameters)
     val rs1      = Mux(hit, op.rs1, 0.U)
     val rs2      = Mux(hit, op.rs2, 0.U)
     val cmpZero  = Mux(hit, op.rs2IsZero || (rs2 === 0.U), false.B)
-    // Prefer zero-lag intra-block static producer lineage when rs1/rs2 was produced in this block
-    val p1       = Mux(hit && op.hasIntra1, op.intraProd1, regProd(rs1))
-    val p2       = Mux(hit && op.hasIntra2, op.intraProd2, regProd(rs2))
+    // Phase 4fix10b: Eliminate 10..30-cycle unrolled-back regProd(1..9,11..31) PC-fingerprint noise.
+    // Use zero-lag intra-block static producer lineage when available, or rollback-safe a0Lineage for x10.
+    val p1       = Mux(hit && op.hasIntra1, op.intraProd1, Mux(hit && rs1 === 10.U, regProd(10), 0.U(16.W)))
+    val p2       = Mux(hit && op.hasIntra2, op.intraProd2, Mux(hit && rs2 === 10.U, regProd(10), 0.U(16.W)))
     val slt1     = Mux(hit && op.hasIntra1, op.intraSlt1, rvSltMask(rs1))
     val slt2     = Mux(hit && op.hasIntra2, op.intraSlt2, rvSltMask(rs2))
     val sltSrc   = hit && (slt1 || (!cmpZero && slt2))
@@ -729,26 +749,8 @@ class SemantageSpe(implicit p: Parameters)
   io.resolveMeta.speAboveTheta := RegEnable(s2_speAboveTheta, s2_fire)
 
   /* --------------------------------------------------------------------------------------------------------------
-     6. Training Pipeline T0 -> T1 (64-Entry Exact FTQ-Indexed Snapshot Ring — Zero PC-Aliasing Corruption)
+     6. Training Pipeline T0 -> T1 -> T2 (True RMW via 3x512 1R1W Mirror SRAMs + 1-Cycle Forward, 3.0 GHz Clean)
      -------------------------------------------------------------------------------------------------------------- */
-  private class SpeCounterSnap extends Bundle {
-    val ppu:  Vec[Vec[SInt]] = Vec(PpuGehlLengths.length, Vec(SpeGehlWays, SInt(SpeGehlCtrWidth.W)))
-    val crcu: Vec[Vec[SInt]] = Vec(CrcuGehlLengths.length, Vec(SpeGehlWays, SInt(SpeGehlCtrWidth.W)))
-    val iffu: Vec[Vec[SInt]] = Vec(IffuGehlLengths.length, Vec(SpeGehlWays, SInt(SpeGehlCtrWidth.W)))
-  }
-  private val speSnapByFtq = RegInit(0.U.asTypeOf(Vec(FtqSize, new SpeCounterSnap)))
-  when(s2_fire) {
-    for (t <- PpuGehlLengths.indices; w <- 0 until SpeGehlWays) {
-      speSnapByFtq(io.s2_ftqIdx).ppu(t)(w) := s2_ppuResp(t)(w).ctr
-    }
-    for (t <- CrcuGehlLengths.indices; w <- 0 until SpeGehlWays) {
-      speSnapByFtq(io.s2_ftqIdx).crcu(t)(w) := s2_crcuResp(t)(w).ctr
-    }
-    for (t <- IffuGehlLengths.indices; w <- 0 until SpeGehlWays) {
-      speSnapByFtq(io.s2_ftqIdx).iffu(t)(w) := s2_iffuResp(t)(w).ctr
-    }
-  }
-
   private val t0_fire        = io.stageCtrl.t0_fire && io.enable && io.sramResetDone
   private val t0_meta        = io.train.meta.spe
   private val t0_scMeta      = io.train.meta.sc
@@ -756,7 +758,7 @@ class SemantageSpe(implicit p: Parameters)
   private val t0_branches    = io.train.branches
 
   // Parallel multi-branch cooperative SC+SPE training: train ALL resolved conditional branches in the block
-  // in a single 1W SRAM cycle via per-way write masks (zero extra SRAM ports).
+  // in a single 1W SRAM cycle via per-way write masks (zero predict-train port conflict).
   private val t0_wayTrainMaskW = WireInit(VecInit.fill(SpeGehlWays)(false.B))
   private val t0_wayTakenW     = WireInit(VecInit.fill(SpeGehlWays)(false.B))
   private val t0_waySpeWrongW  = WireInit(VecInit.fill(SpeGehlWays)(false.B))
@@ -788,39 +790,85 @@ class SemantageSpe(implicit p: Parameters)
 
   private val t0_wayTrainMask = t0_wayTrainMaskW.asUInt
   private val t0_needTrain    = t0_fire && t0_wayTrainMask.orR
+  private val t0_ppuWayMask   = t0_wayTrainMask & t0_meta.brOpHitMask
 
+  // T0: Issue read to 1R1W mirror SRAMs (bypassWrite=true handles T2-write -> T0-read same-set hazard)
+  ppuTrainTables.zipWithIndex.foreach { case (tbl, tIdx) =>
+    tbl.io.r.apply(t0_needTrain && t0_ppuWayMask.orR, t0_meta.ppuIdx(tIdx))
+  }
+  crcuTrainTables.zipWithIndex.foreach { case (tbl, tIdx) =>
+    tbl.io.r.apply(t0_needTrain, t0_meta.crcuIdx(tIdx))
+  }
+  iffuTrainTables.zipWithIndex.foreach { case (tbl, tIdx) =>
+    tbl.io.r.apply(t0_needTrain, t0_meta.iffuIdx(tIdx))
+  }
+
+  // T1: Compute true RMW saturating updates (with T2->T1 bypass for back-to-back same-set training)
   private val t1_needTrain    = RegNext(t0_needTrain, false.B)
   private val t1_wayTrainMask = RegEnable(t0_wayTrainMask, 0.U(SpeGehlWays.W), t0_needTrain)
   private val t1_wayTaken     = RegEnable(t0_wayTakenW, t0_needTrain)
   private val t1_waySpeWrong  = RegEnable(t0_waySpeWrongW, t0_needTrain)
   private val t1_wayAboveTh   = RegEnable(t0_wayAboveThW, t0_needTrain)
   private val t1_meta         = RegEnable(t0_meta, t0_needTrain)
-  private val t1_snap         = RegEnable(speSnapByFtq(io.train_ftqIdx), t0_needTrain)
   private val t1_ppuWayMask   = t1_wayTrainMask & t1_meta.brOpHitMask
 
-  ppuTables.zipWithIndex.foreach { case (tbl, tIdx) =>
-    val wData = VecInit((0 until SpeGehlWays).map { w =>
-      val e = Wire(new SemantageGehlEntry(SpeGehlCtrWidth))
-      e.ctr := satUpdate(t1_snap.ppu(tIdx)(w), t1_wayTaken(w))
+  // T2 pipeline registers (pure FF-to-SRAM write boundary for 3.0 GHz STA)
+  private val t2_needTrain    = RegNext(t1_needTrain, false.B)
+  private val t2_wayTrainMask = RegEnable(t1_wayTrainMask, 0.U(SpeGehlWays.W), t1_needTrain)
+  private val t2_ppuWayMask   = RegEnable(t1_ppuWayMask, 0.U(SpeGehlWays.W), t1_needTrain)
+  private val t2_ppuIdx       = RegEnable(t1_meta.ppuIdx, t1_needTrain)
+  private val t2_crcuIdx      = RegEnable(t1_meta.crcuIdx, t1_needTrain)
+  private val t2_iffuIdx      = RegEnable(t1_meta.iffuIdx, t1_needTrain)
+
+  private val t2_ppuWData  = Wire(Vec(PpuGehlLengths.length, Vec(SpeGehlWays, new SemantageGehlEntry(SpeGehlCtrWidth))))
+  private val t2_crcuWData = Wire(Vec(CrcuGehlLengths.length, Vec(SpeGehlWays, new SemantageGehlEntry(SpeGehlCtrWidth))))
+  private val t2_iffuWData = Wire(Vec(IffuGehlLengths.length, Vec(SpeGehlWays, new SemantageGehlEntry(SpeGehlCtrWidth))))
+
+  private val t1_ppuWData = VecInit(ppuTrainTables.zipWithIndex.map { case (tbl, tIdx) =>
+    val fwdHit = t2_needTrain && t2_ppuWayMask.orR && (t2_ppuIdx(tIdx) === t1_meta.ppuIdx(tIdx))
+    VecInit((0 until SpeGehlWays).map { w =>
+      val oldCtr = Mux(fwdHit && t2_ppuWayMask(w), t2_ppuWData(tIdx)(w).ctr, tbl.io.r.resp.data(w).ctr)
+      val e      = Wire(new SemantageGehlEntry(SpeGehlCtrWidth))
+      e.ctr := satUpdate(oldCtr, t1_wayTaken(w))
       e
     })
-    tbl.io.w.apply(t1_needTrain && t1_ppuWayMask.orR, wData, t1_meta.ppuIdx(tIdx), t1_ppuWayMask)
+  })
+  private val t1_crcuWData = VecInit(crcuTrainTables.zipWithIndex.map { case (tbl, tIdx) =>
+    val fwdHit = t2_needTrain && (t2_crcuIdx(tIdx) === t1_meta.crcuIdx(tIdx))
+    VecInit((0 until SpeGehlWays).map { w =>
+      val oldCtr = Mux(fwdHit && t2_wayTrainMask(w), t2_crcuWData(tIdx)(w).ctr, tbl.io.r.resp.data(w).ctr)
+      val e      = Wire(new SemantageGehlEntry(SpeGehlCtrWidth))
+      e.ctr := satUpdate(oldCtr, t1_wayTaken(w))
+      e
+    })
+  })
+  private val t1_iffuWData = VecInit(iffuTrainTables.zipWithIndex.map { case (tbl, tIdx) =>
+    val fwdHit = t2_needTrain && (t2_iffuIdx(tIdx) === t1_meta.iffuIdx(tIdx))
+    VecInit((0 until SpeGehlWays).map { w =>
+      val oldCtr = Mux(fwdHit && t2_wayTrainMask(w), t2_iffuWData(tIdx)(w).ctr, tbl.io.r.resp.data(w).ctr)
+      val e      = Wire(new SemantageGehlEntry(SpeGehlCtrWidth))
+      e.ctr := satUpdate(oldCtr, t1_wayTaken(w))
+      e
+    })
+  })
+
+  t2_ppuWData  := RegEnable(t1_ppuWData, t1_needTrain)
+  t2_crcuWData := RegEnable(t1_crcuWData, t1_needTrain)
+  t2_iffuWData := RegEnable(t1_iffuWData, t1_needTrain)
+
+  // T2: Write both predict SRAMs and mirror SRAMs identically
+  ppuTables.zip(ppuTrainTables).zipWithIndex.foreach { case ((pTbl, tTbl), tIdx) =>
+    val en = t2_needTrain && t2_ppuWayMask.orR
+    pTbl.io.w.apply(en, t2_ppuWData(tIdx), t2_ppuIdx(tIdx), t2_ppuWayMask)
+    tTbl.io.w.apply(en, t2_ppuWData(tIdx), t2_ppuIdx(tIdx), t2_ppuWayMask)
   }
-  crcuTables.zipWithIndex.foreach { case (tbl, tIdx) =>
-    val wData = VecInit((0 until SpeGehlWays).map { w =>
-      val e = Wire(new SemantageGehlEntry(SpeGehlCtrWidth))
-      e.ctr := satUpdate(t1_snap.crcu(tIdx)(w), t1_wayTaken(w))
-      e
-    })
-    tbl.io.w.apply(t1_needTrain, wData, t1_meta.crcuIdx(tIdx), t1_wayTrainMask)
+  crcuTables.zip(crcuTrainTables).zipWithIndex.foreach { case ((pTbl, tTbl), tIdx) =>
+    pTbl.io.w.apply(t2_needTrain, t2_crcuWData(tIdx), t2_crcuIdx(tIdx), t2_wayTrainMask)
+    tTbl.io.w.apply(t2_needTrain, t2_crcuWData(tIdx), t2_crcuIdx(tIdx), t2_wayTrainMask)
   }
-  iffuTables.zipWithIndex.foreach { case (tbl, tIdx) =>
-    val wData = VecInit((0 until SpeGehlWays).map { w =>
-      val e = Wire(new SemantageGehlEntry(SpeGehlCtrWidth))
-      e.ctr := satUpdate(t1_snap.iffu(tIdx)(w), t1_wayTaken(w))
-      e
-    })
-    tbl.io.w.apply(t1_needTrain, wData, t1_meta.iffuIdx(tIdx), t1_wayTrainMask)
+  iffuTables.zip(iffuTrainTables).zipWithIndex.foreach { case ((pTbl, tTbl), tIdx) =>
+    pTbl.io.w.apply(t2_needTrain, t2_iffuWData(tIdx), t2_iffuIdx(tIdx), t2_wayTrainMask)
+    tTbl.io.w.apply(t2_needTrain, t2_iffuWData(tIdx), t2_iffuIdx(tIdx), t2_wayTrainMask)
   }
 
   when(t1_needTrain) {

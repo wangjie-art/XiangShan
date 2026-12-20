@@ -232,10 +232,10 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val s2_globalPercsum = VecInit(s1_globalPercsum.map(RegEnable(_, s1_fire)))
 
   // Fuse unbiased SEMANTAGE SPE (PPU + NOS CRCU v2 + IFFU) semantic perception sum into SC S2->S3 fusion tree
-  // Phase 4fix9: 0.75x zero-deadzone fusion (s - (s >> 2), clamp [-64, +63]) to unlock SPE semantic signal in 50k windows
+  // Phase 4fix10b: Calibrated 0.5x zero-deadzone fusion (s >> 1, clamp [-32, +31]) for 3x512 RMW SPE tables
   private val s2_speScaledPercsum = VecInit(io.fromSpePercsum.map { s =>
-    val scaled = s -& (s >> 2)
-    Mux(scaled > 63.S, 63.S(9.W), Mux(scaled < -64.S, -64.S(9.W), scaled(8, 0).asSInt))
+    val scaled = (s >> 1).asSInt
+    Mux(scaled > 31.S, 31.S(9.W), Mux(scaled < -32.S, -32.S(9.W), scaled(8, 0).asSInt))
   })
   private val s2_mergePercsum     = Seq(s2_pathPercsum, s2_globalPercsum, s2_bwPercsum, s2_imliPercsum, s2_speScaledPercsum)
   private val s2_sumPercsum       = VecInit.tabulate(NumWays)(j => ParallelSingedExpandingAdd(s2_mergePercsum.map(_(j))))

@@ -9,7 +9,7 @@ import xiangshan.frontend.bpu.HasBpuParameters
 
 case class SemantageParameters(
     // Master switches (all enabled by default in DefaultConfig for Rev 4.0 maximum integration)
-    EnableSpe:                Boolean = false, // Phase 4fix10a: A/B disable SPE for clean ablation (uTAGE-2t + 4-Bank SC + TC)
+    EnableSpe:                Boolean = true, // Phase 4fix10b: re-enable SPE with structural hardware fixes (3x512 RMW + clean PPU)
     EnableLoopOverride:       Boolean = true,
     EnableShadowPrefetcher:   Boolean = true,
     EnableMultiExitUftb:      Boolean = true,
@@ -56,12 +56,12 @@ case class SemantageParameters(
     BrOpCacheSets:    Int = 256,
     BrOpCacheWays:    Int = 8,
     BrOpCacheTagBits: Int = 11,
-    GehlSets:         Int = 128,
+    GehlSets:         Int = 512, // Phase 4fix10b: 3x512 (9-bit index) replaces 9x128 (7-bit) to cut 64b-feature aliasing by 4x
     GehlWays:         Int = 8,
     GehlCtrWidth:     Int = 6,
-    PpuGehlLengths:   Seq[Int] = Seq(16, 32, 60),
-    CrcuGehlLengths:  Seq[Int] = Seq(12, 24, 48),
-    IffuGehlLengths:  Seq[Int] = Seq(12, 28, 56),
+    PpuGehlLengths:   Seq[Int] = Seq(16),
+    CrcuGehlLengths:  Seq[Int] = Seq(16),
+    IffuGehlLengths:  Seq[Int] = Seq(16),
     CallHistLength:   Int = 28,
     CallFpWidth:      Int = 12,
     IndTgtHistLength: Int = 28,
