@@ -9,9 +9,9 @@ import xiangshan.frontend.bpu.HasBpuParameters
 
 case class SemantageParameters(
     // Master switches (all enabled by default in DefaultConfig for Rev 4.0 maximum integration)
-    EnableSpe:                Boolean = true, // Phase 4fix10b: re-enable SPE with structural hardware fixes (3x512 RMW + clean PPU)
+    EnableSpe:                Boolean = true, // Phase 4fix11a: Native Semantic-SC feature extractor (CRCU+IFFU + PPU)
     EnableLoopOverride:       Boolean = true,
-    EnableShadowPrefetcher:   Boolean = true,
+    EnableShadowPrefetcher:   Boolean = false, // Phase 4fix11b: A/B disable ShadowPrefetcher to test L2/DRAM contention on backend-bound points
     EnableMultiExitUftb:      Boolean = true,
     EnableFtqPartialRollback: Boolean = true,
     EnableS1MiniTage:         Boolean = false,
