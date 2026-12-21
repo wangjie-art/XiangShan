@@ -22,21 +22,21 @@ import xiangshan.frontend.bpu.ScTableInfo
 
 case class ScParameters(
     PathTableInfos: Seq[ScTableInfo] = Seq(
-      new ScTableInfo(128, 8),
-      new ScTableInfo(128, 16)
+      new ScTableInfo(256, 8),
+      new ScTableInfo(256, 16)
     ),
     GlobalTableInfos: Seq[ScTableInfo] = Seq(
-      new ScTableInfo(128, 8),
-      new ScTableInfo(128, 16)
+      new ScTableInfo(256, 8),
+      new ScTableInfo(256, 16)
     ),
     BackwardTableInfos: Seq[ScTableInfo] = Seq(
-      new ScTableInfo(128, 4),
-      new ScTableInfo(128, 8)
+      new ScTableInfo(256, 4),
+      new ScTableInfo(256, 8)
     ),
     ImliTableInfo:       ScTableInfo = new ScTableInfo(128, 8),
     BiasTableInfo:       ScTableInfo = new ScTableInfo(128, 0),
-    SemCrcuTableInfo:    ScTableInfo = new ScTableInfo(256, 16), // Phase 4fix14a: 256-set x 16b CRCU (confidence-gated |ctr|>=8)
-    SemPpuTableInfo:     ScTableInfo = new ScTableInfo(512, 16), // Phase 4fix14a: 512-set (9b idx) x 16b full-power PPU table
+    SemCrcuTableInfo:    ScTableInfo = new ScTableInfo(256, 16), // Phase 4fix15a: 256-set x 16b CRCU (confidence-gated |ctr|>=8)
+    SemPpuTableInfo:     ScTableInfo = new ScTableInfo(256, 16), // Phase 4fix15a: Restore 12b 256-set sweet spot (61% acc / 72% flip_sc on 50k)
     NumWays:             Int = 8,
     BiasUseTageBitWidth: Int = 2,    // use tage_taken as index bits
     PathEnable:          Boolean = true,
