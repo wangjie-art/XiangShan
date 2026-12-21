@@ -124,15 +124,15 @@ class SemantageSpeRedirectMeta(implicit p: Parameters) extends BpuBundle with Ha
 }
 
 /**
- * Phase 4fix12a: Native Semantic-SC Feature Bus from SPE (Zero-Lag BSSC Cross-Block PPU + NOS CRCU + IFFU) -> SC.
- * - s0_crcuFlowFeat (16b) & s0_hasCrcuFlowCtx: ready at S0 (pure FF) for 256-set 4-bank SC CRCU+IFFU table.
- * - s1_ppuFeat (16b) & s1_brOpHitMask (8b): ready at S1 (from BrOpCache + speculative BSSC) for 256-set 4-bank SC PPU table.
+ * Phase 4fix13a: Native Semantic-SC Feature Bus from SPE (Zero-Lag BSSC Cross-Block PPU + Low-Entropy CRCU) -> SC.
+ * - s0_crcuFlowFeat (8b) & s0_hasCrcuFlowCtx: ready at S0 (pure FF) for 256-set 1:1 zero-fold SC CRCU table.
+ * - s1_ppuFeat (8b) & s1_brOpHitMask (8b): ready at S1 (from BrOpCache + speculative BSSC) for 256-set 1:1 SC PPU table.
  */
 class SpeToScIO(implicit p: Parameters) extends BpuBundle with HasSemantageParameters {
   val enable:            Bool = Bool()
-  val s0_crcuFlowFeat:   UInt = UInt(16.W)
+  val s0_crcuFlowFeat:   UInt = UInt(8.W)
   val s0_hasCrcuFlowCtx: Bool = Bool()
-  val s1_ppuFeat:        UInt = UInt(16.W)
+  val s1_ppuFeat:        UInt = UInt(8.W)
   val s1_brOpHitMask:    UInt = UInt(SpeGehlWays.W)
 }
 

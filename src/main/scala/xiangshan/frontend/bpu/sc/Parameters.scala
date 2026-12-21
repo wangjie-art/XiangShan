@@ -35,8 +35,8 @@ case class ScParameters(
     ),
     ImliTableInfo:       ScTableInfo = new ScTableInfo(128, 8),
     BiasTableInfo:       ScTableInfo = new ScTableInfo(128, 0),
-    SemCrcuTableInfo:    ScTableInfo = new ScTableInfo(256, 16), // Phase 4fix12a: 256-set (8b idx) x 16b low-entropy CRCU+IFFU table
-    SemPpuTableInfo:     ScTableInfo = new ScTableInfo(256, 16), // Phase 4fix12a: 256-set (8b idx) x 16b zero-lag cross-block PPU table
+    SemCrcuTableInfo:    ScTableInfo = new ScTableInfo(256, 8),  // Phase 4fix13a: 256-set (8b idx) x 8b 1:1 zero-fold CRCU table
+    SemPpuTableInfo:     ScTableInfo = new ScTableInfo(256, 8),  // Phase 4fix13a: 256-set (8b idx) x 8b 1:1 pure semantic PPU table
     NumWays:             Int = 8,
     BiasUseTageBitWidth: Int = 2,    // use tage_taken as index bits
     PathEnable:          Boolean = true,

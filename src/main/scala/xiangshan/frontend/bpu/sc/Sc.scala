@@ -271,8 +271,11 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
 
   private val s1_imliPercsum = VecInit(s1_imliResp.map(entry => getPercsum(entry.ctr.value)))
   private val s1_biasPercsum = VecInit(s1_biasResp.map(entry => getPercsum(entry.ctr.value)))
+  // Phase 4fix13a: Confidence-gate CRCU (|ctr| >= 8) so cold/aliased call-context entries inject zero noise into SC sum
   private val s1_semCrcuPercsum = VecInit(semCrcuTable.io.predictReadResp.map { entry =>
-    Mux(s1_semCrcuValid, getPercsum(entry.ctr.value), 0.S((CtrWidth + 1).W))
+    val ctr    = entry.ctr.value
+    val strong = (ctr >= 8.S) || (ctr <= (-9).S)
+    Mux(s1_semCrcuValid && strong, getPercsum(ctr), 0.S((CtrWidth + 1).W))
   })
 
   // S1: Read native Semantic-SC PPU provenance table using zero-lag BrOpCache feature (no extra t0_bankConflict)
@@ -305,8 +308,11 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     Mux1H(s2_semBankMask, semPpuPredSram.map(_.io.r.resp.data)),
     RegNext(s1_fire && s1_semPpuValid, init = false.B)
   )
+  // Phase 4fix13a: Light deadzone (|ctr| >= 2) eliminates cold-entry +1 bias while preserving full PPU semantic weight
   private val s2_semPpuPercsum = VecInit.tabulate(NumWays) { w =>
-    Mux(s2_semBrOpHitMask(w), getPercsum(s2_semPpuResp(w).ctr.value), 0.S((CtrWidth + 1).W))
+    val ctr    = s2_semPpuResp(w).ctr.value
+    val active = (ctr >= 2.S) || (ctr <= (-3).S)
+    Mux(s2_semBrOpHitMask(w) && active, getPercsum(ctr), 0.S((CtrWidth + 1).W))
   }
 
   private val s2_mergePercsum = Seq(
