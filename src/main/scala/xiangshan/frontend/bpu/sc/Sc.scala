@@ -271,17 +271,21 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
 
   private val s1_imliPercsum = VecInit(s1_imliResp.map(entry => getPercsum(entry.ctr.value)))
   private val s1_biasPercsum = VecInit(s1_biasResp.map(entry => getPercsum(entry.ctr.value)))
-  // Phase 4fix13a: Confidence-gate CRCU (|ctr| >= 8) so cold/aliased call-context entries inject zero noise into SC sum
+  // Phase 4fix14a: Keep CRCU confidence-gate (|ctr| >= 8) to eliminate noise, track raw sign separately for true telemetry
+  private val s1_semCrcuRawTaken = VecInit(semCrcuTable.io.predictReadResp.map(_.ctr.value >= 0.S))
   private val s1_semCrcuPercsum = VecInit(semCrcuTable.io.predictReadResp.map { entry =>
     val ctr    = entry.ctr.value
     val strong = (ctr >= 8.S) || (ctr <= (-9).S)
     Mux(s1_semCrcuValid && strong, getPercsum(ctr), 0.S((CtrWidth + 1).W))
   })
 
-  // S1: Read native Semantic-SC PPU provenance table using zero-lag BrOpCache feature (no extra t0_bankConflict)
+  // S1: Read native 512-set Semantic-SC PPU provenance table using dedicated 9-bit setIdx (no extra t0_bankConflict)
+  private val semPpuSetIdxWidth = log2Ceil(SemPpuTableInfo.NumSets)
+  private val semPpuAddrFields  = generateAddrField(Option(semPpuSetIdxWidth))
   private val s1_semBrOpHitMask = Mux(SemEnable.B && io.fromSpe.enable, io.fromSpe.s1_brOpHitMask, 0.U(NumWays.W))
   private val s1_semPpuValid    = s1_semBrOpHitMask.orR
-  private val s1_semPpuIdx      = semCrcuTable.getTableIdx(s1_startPc, io.fromSpe.s1_ppuFeat)
+  private val s1_semPpuIdx = semPpuAddrFields.extract("setIdx", s1_startPc) ^
+    computeFoldedHist(io.fromSpe.s1_ppuFeat, semPpuSetIdxWidth)(SemPpuTableInfo.HistoryLength)
   semPpuPredSram.zipWithIndex.foreach { case (bank, bankIdx) =>
     bank.io.r.req.valid       := s1_fire && s1_semPpuValid && s1_bankMask(bankIdx)
     bank.io.r.req.bits.setIdx := s1_semPpuIdx
@@ -295,11 +299,12 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
 
   private val s2_biasPercsum = VecInit(s1_biasPercsum.map(RegEnable(_, s1_fire)))
 
-  private val s2_bwPercsum      = VecInit(s1_bwPercsum.map(RegEnable(_, s1_fire)))
-  private val s2_imliPercsum    = VecInit(s1_imliPercsum.map(RegEnable(_, s1_fire)))
-  private val s2_pathPercsum    = VecInit(s1_pathPercsum.map(RegEnable(_, s1_fire)))
-  private val s2_globalPercsum  = VecInit(s1_globalPercsum.map(RegEnable(_, s1_fire)))
-  private val s2_semCrcuPercsum = VecInit(s1_semCrcuPercsum.map(RegEnable(_, s1_fire)))
+  private val s2_bwPercsum       = VecInit(s1_bwPercsum.map(RegEnable(_, s1_fire)))
+  private val s2_imliPercsum     = VecInit(s1_imliPercsum.map(RegEnable(_, s1_fire)))
+  private val s2_pathPercsum     = VecInit(s1_pathPercsum.map(RegEnable(_, s1_fire)))
+  private val s2_globalPercsum   = VecInit(s1_globalPercsum.map(RegEnable(_, s1_fire)))
+  private val s2_semCrcuPercsum  = VecInit(s1_semCrcuPercsum.map(RegEnable(_, s1_fire)))
+  private val s2_semCrcuRawTaken = RegEnable(s1_semCrcuRawTaken, s1_fire)
 
   private val s2_semBankMask    = RegEnable(s1_bankMask, s1_fire)
   private val s2_semBrOpHitMask = RegEnable(s1_semBrOpHitMask, 0.U(NumWays.W), s1_fire)
@@ -308,11 +313,9 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     Mux1H(s2_semBankMask, semPpuPredSram.map(_.io.r.resp.data)),
     RegNext(s1_fire && s1_semPpuValid, init = false.B)
   )
-  // Phase 4fix13a: Light deadzone (|ctr| >= 2) eliminates cold-entry +1 bias while preserving full PPU semantic weight
+  // Phase 4fix14a: Restore full un-gated 16-bit PPU weight (72% flip_sc in 12b) on 512-set table
   private val s2_semPpuPercsum = VecInit.tabulate(NumWays) { w =>
-    val ctr    = s2_semPpuResp(w).ctr.value
-    val active = (ctr >= 2.S) || (ctr <= (-3).S)
-    Mux(s2_semBrOpHitMask(w) && active, getPercsum(ctr), 0.S((CtrWidth + 1).W))
+    Mux(s2_semBrOpHitMask(w), getPercsum(s2_semPpuResp(w).ctr.value), 0.S((CtrWidth + 1).W))
   }
 
   private val s2_mergePercsum = Seq(
@@ -349,7 +352,7 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val s2_bwPred      = s2_wayIdx.map(wayIdx => s2_bwPercsum(wayIdx) >= 0.S)         // for performance counter
   private val s2_imliPred    = s2_wayIdx.map(wayIdx => s2_imliPercsum(wayIdx) >= 0.S)       // for performance counter
   private val s2_biasPred    = s2_biasWayIdx.map(biasIdx => s2_biasPercsum(biasIdx) >= 0.S) // for performance counter
-  private val s2_semCrcuPred = s2_wayIdx.map(wayIdx => s2_semCrcuPercsum(wayIdx) >= 0.S)    // for performance counter
+  private val s2_semCrcuPred = s2_wayIdx.map(wayIdx => s2_semCrcuRawTaken(wayIdx))          // true raw CRCU sign for telemetry
   private val s2_semPpuPred  = s2_wayIdx.map(wayIdx => s2_semPpuPercsum(wayIdx) >= 0.S)     // for performance counter
 
   private val s2_totalPercsumAll = VecInit(s2_biasPercsum.zipWithIndex.map {

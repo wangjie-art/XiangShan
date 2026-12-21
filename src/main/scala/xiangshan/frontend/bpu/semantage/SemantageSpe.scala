@@ -599,9 +599,9 @@ class SemantageSpe(implicit p: Parameters)
   brOpCache.io.r.apply(s0_fire, getBrOpSet(s0_pcUInt))
   bsscSram.io.r.apply(s0_fire, getBrOpSet(s0_pcUInt))
 
-  // S0: 8-bit 1:1 zero-fold low-entropy CRCU fingerprint (top call site + 2b flow dir, eliminates callFp1/indTgt aliasing)
-  private val s0_crcuFlowFeat   = Cat(callFp0(5, 0), flowGhist(1, 0))
-  private val s0_hasCrcuFlowCtx = callFp0 =/= 0.U
+  // S0: 16-bit CRCU call-stack + IFFU indirect-target fingerprint (confidence-gated in SC to block noise)
+  private val s0_crcuFlowFeat   = Cat(callFp0(7, 0), callHist(3, 0) ^ indTgtHist(3, 0), callFp1(3, 0))
+  private val s0_hasCrcuFlowCtx = (callHist =/= 0.U) || (callFp0 =/= 0.U) || (indTgtHist =/= 0.U)
 
   private val s1_brOps   = brOpCache.io.r.resp.data
   private val s1_brOpTag = getBrOpTag(s1_pcUInt)
@@ -610,7 +610,7 @@ class SemantageSpe(implicit p: Parameters)
   s1_bsscEntryW := bsscSram.io.r.resp.data(0)
   s1_bsscHitW   := s1_bsscEntryW.valid && (s1_bsscEntryW.tag === s1_brOpTag)
 
-  private def packSemanticFeat(op: SemantageBrOpEntry, hit: Bool): (UInt, Bool) = {
+  private def packSemanticFeat(op: SemantageBrOpEntry, hit: Bool, ghist4: UInt): (UInt, Bool) = {
     val rs1      = Mux(hit, op.rs1, 0.U)
     val rs2      = Mux(hit, op.rs2, 0.U)
     val cmpZero  = Mux(hit, op.rs2IsZero || (rs2 === 0.U), false.B)
@@ -631,22 +631,23 @@ class SemantageSpe(implicit p: Parameters)
     val retDep   = hit && (rs1 === 10.U || ret1 || (!cmpZero && ret2))
     val loadDep  = hit && (load1 || (!cmpZero && load2))
     val loadLoad = hit && !cmpZero && load1 && load2
-    // Phase 4fix13a: Pure 8-bit 1:1 zero-fold RV64 semantic feature (removes ghist4 fragmentation for fast 50k convergence)
-    val feat8    = Cat(sltSrc, spRel, argSrc, retDep, loadDep, loadLoad, cmpZero, crossDep)
-    (feat8, crossDep)
+    val prodKind = Mux(op.hasIntra1, op.intraProd1(10, 9), Mux(load1, 3.U(2.W), Mux(slt1, 2.U(2.W), 0.U(2.W))))
+    // Phase 4fix14a: Restore 12b's 72%-flip_sc 16-bit PPU feature (ghist4 + 8 semantic flags + rs1^rs2 + prodKind)
+    val feat16   = Cat(ghist4, sltSrc, spRel, argSrc, retDep, loadDep, loadLoad, cmpZero, crossDep, rs1(1, 0) ^ rs2(1, 0), prodKind)
+    (feat16, crossDep)
   }
 
   private val s1_brOpHits = VecInit((0 until SpeGehlWays).map { w =>
     s1_brOps(w).valid && s1_brOps(w).tag === s1_brOpTag
   })
   private val s1_semPacked = (0 until SpeGehlWays).map { w =>
-    packSemanticFeat(s1_brOps(w), s1_brOpHits(w))
+    packSemanticFeat(s1_brOps(w), s1_brOpHits(w), s1_ghrTail(3, 0))
   }
   private val s1_semFeats = VecInit((0 until SpeGehlWays).map { w =>
-    Mux(s1_brOpHits(w), s1_semPacked(w)._1, 0.U(8.W))
+    Mux(s1_brOpHits(w), s1_semPacked(w)._1, 0.U(16.W))
   })
   private val s1_crossDepAny   = VecInit(s1_semPacked.map(_._2)).asUInt.orR
-  private val s1_mergedSemFeat = Mux(s1_brOpHits.asUInt.orR, PriorityMux(s1_brOpHits, s1_semFeats), 0.U(8.W))
+  private val s1_mergedSemFeat = Mux(s1_brOpHits.asUInt.orR, PriorityMux(s1_brOpHits, s1_semFeats), 0.U(16.W))
   private val s2_brOpHitMask   = RegEnable(s1_brOpHits.asUInt, 0.U(SpeGehlWays.W), s1_fire)
   private val s2_crossDepAny   = RegEnable(s1_crossDepAny, false.B, s1_fire)
 
