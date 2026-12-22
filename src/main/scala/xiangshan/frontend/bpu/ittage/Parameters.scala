@@ -20,13 +20,13 @@ import xiangshan.frontend.bpu.HasBpuParameters
 import xiangshan.frontend.bpu.IttageTableInfo
 
 case class IttageParameters(
+    // Phase 4fix17a: Restore baseline 5-table ITTAGE (2,048 entries) to eliminate +26.8% 50k warmup regression
     TableInfos: Seq[IttageTableInfo] = Seq(
-      new IttageTableInfo(512, 4),
-      new IttageTableInfo(512, 8),
+      new IttageTableInfo(256, 4),
+      new IttageTableInfo(256, 8),
       new IttageTableInfo(512, 13),
       new IttageTableInfo(512, 16),
-      new IttageTableInfo(512, 32),
-      new IttageTableInfo(512, 64)
+      new IttageTableInfo(512, 32)
     ),
     NumBanks:           Int = 2,
     TagWidth:           Int = 9,
