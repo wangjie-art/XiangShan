@@ -22,16 +22,16 @@ import xiangshan.frontend.bpu.ScTableInfo
 
 case class ScParameters(
     PathTableInfos: Seq[ScTableInfo] = Seq(
-      new ScTableInfo(256, 8),
-      new ScTableInfo(256, 16)
+      new ScTableInfo(128, 8),
+      new ScTableInfo(128, 16)
     ),
     GlobalTableInfos: Seq[ScTableInfo] = Seq(
-      new ScTableInfo(256, 8),
-      new ScTableInfo(256, 16)
+      new ScTableInfo(128, 8),
+      new ScTableInfo(128, 16)
     ),
     BackwardTableInfos: Seq[ScTableInfo] = Seq(
-      new ScTableInfo(256, 4),
-      new ScTableInfo(256, 8)
+      new ScTableInfo(128, 4),
+      new ScTableInfo(128, 8)
     ),
     ImliTableInfo:       ScTableInfo = new ScTableInfo(128, 8),
     BiasTableInfo:       ScTableInfo = new ScTableInfo(128, 0),
