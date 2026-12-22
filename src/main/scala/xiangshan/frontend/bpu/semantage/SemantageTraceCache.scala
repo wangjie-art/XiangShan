@@ -76,7 +76,8 @@ class SemantageTraceCache(implicit p: Parameters)
     val filterPc:     Pc   = Input(Pc())
     val filterEndOff: UInt = Input(UInt(CfiPositionWidth.W))
     val filterTaken:  Bool = Input(Bool())
-    val filterMayHit: Bool = Output(Bool())
+    val filterMayHit:     Bool = Output(Bool())
+    val filterMayHitLe16: Bool = Output(Bool())
 
     // S1 & S2 Stall/Flush synchronization with IFU pipeline
     val s1_fire:       Bool = Input(Bool())
@@ -164,6 +165,7 @@ class SemantageTraceCache(implicit p: Parameters)
   // 512-bit FF valid vector + 6-bit Mini-Tag Shadow Filter + 3-bit Tree-PLRU + 4-bit FENCE.I flush_epoch
   private val validFF    = RegInit(VecInit.fill(TcSets)(0.U(TcWays.W)))
   private val miniTagFF  = Reg(Vec(TcSets, Vec(TcWays, UInt(6.W))))
+  private val le16FF     = Reg(Vec(TcSets, Vec(TcWays, Bool())))
   private val plruFF     = RegInit(VecInit.fill(TcSets)(0.U(3.W)))
   private val flushEpoch = RegInit(0.U(TcEpochWidth.W))
   private def calcMiniTag(fullTag: UInt, endOff: UInt, taken: Bool): UInt =
@@ -246,6 +248,9 @@ class SemantageTraceCache(implicit p: Parameters)
   private val filterMiniTag = calcMiniTag(filterFullTag, io.filterEndOff, io.filterTaken)
   io.filterMayHit := io.enable && sramReady && !io.coherencyFlush && VecInit((0 until TcWays).map { w =>
     validFF(filterSet)(w) && (miniTagFF(filterSet)(w) === filterMiniTag)
+  }).asUInt.orR
+  io.filterMayHitLe16 := io.enable && sramReady && !io.coherencyFlush && VecInit((0 until TcWays).map { w =>
+    validFF(filterSet)(w) && (miniTagFF(filterSet)(w) === filterMiniTag) && le16FF(filterSet)(w)
   }).asUInt.orR
 
   /* --------------------------------------------------------------------------------------------------------------
@@ -629,6 +634,7 @@ class SemantageTraceCache(implicit p: Parameters)
     when(fillDoWrite) {
       validFF(wSetW)                  := validFF(wSetW) | UIntToOH(fillVictimWay, TcWays)
       miniTagFF(wSetW)(fillVictimWay) := calcMiniTag(wFullTagW, wEndOffsetW, wTakenW)
+      le16FF(wSetW)(fillVictimWay)    := !fillCntM1(4)
       plruFF(wSetW)                   := plruUpdate(effPlruForVictim, fillVictimWay)
     }
     // Macro pending-check state transitions

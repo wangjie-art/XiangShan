@@ -313,12 +313,10 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     Mux1H(s2_semBankMask, semPpuPredSram.map(_.io.r.resp.data)),
     RegNext(s1_fire && s1_semPpuValid, init = false.B)
   )
-  // Phase 4fix17a: Gate SemPpu on confidence (|ctr| >= 8, symmetric with SemCrcu) to stop 44.8% noisy SPE flips
+  // Phase 4fix18a: Restore un-gated SemPpu (17a |ctr|>=8 gate starved 50k SC sum & hurt SC 0.2188%->0.2233%)
   private val s2_semPpuRawTaken = VecInit(s2_semPpuResp.map(_.ctr.value >= 0.S))
   private val s2_semPpuPercsum = VecInit.tabulate(NumWays) { w =>
-    val ctr    = s2_semPpuResp(w).ctr.value
-    val strong = (ctr >= 8.S) || (ctr <= (-9).S)
-    Mux(s2_semBrOpHitMask(w) && strong, getPercsum(ctr), 0.S((CtrWidth + 1).W))
+    Mux(s2_semBrOpHitMask(w), getPercsum(s2_semPpuResp(w).ctr.value), 0.S((CtrWidth + 1).W))
   }
 
   private val s2_mergePercsum = Seq(
