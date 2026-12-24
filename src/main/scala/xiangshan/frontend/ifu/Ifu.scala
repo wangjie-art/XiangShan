@@ -770,15 +770,12 @@ class Ifu(implicit p: Parameters) extends IfuModule
   tcFastS0Bank0      := tcBankOf(tcFastS0Req0.startVAddr.toUInt)
   tcFastS0Bank1      := tcBankOf(tcFastS0Req1.startVAddr.toUInt)
   // Phase 4fix6: Pure-FF 6-bit Mini-Tag F0 Presence Filter eliminates ~94% of 2-cycle tcFastHoldMainPipe miss penalties & partial drops
-  private val tcFastS0MayHit0     = Mux(tcFastS0Bank0, traceCacheBanks(1).io.filterMayHit, traceCacheBanks(0).io.filterMayHit)
-  private val tcFastS0MayHit1     = Mux(tcFastS0Bank1, traceCacheBanks(1).io.filterMayHit, traceCacheBanks(0).io.filterMayHit)
-  private val tcFastS0MayHitLe16_0 = Mux(tcFastS0Bank0, traceCacheBanks(1).io.filterMayHitLe16, traceCacheBanks(0).io.filterMayHitLe16)
-  private val tcFastS0MayHitLe16_1 = Mux(tcFastS0Bank1, traceCacheBanks(1).io.filterMayHitLe16, traceCacheBanks(0).io.filterMayHitLe16)
+  private val tcFastS0MayHit0 = Mux(tcFastS0Bank0, traceCacheBanks(1).io.filterMayHit, traceCacheBanks(0).io.filterMayHit)
+  private val tcFastS0MayHit1 = Mux(tcFastS0Bank1, traceCacheBanks(1).io.filterMayHit, traceCacheBanks(0).io.filterMayHit)
   tcFastS0Fire0      := tcFastMode && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked && tcFastS0MayHit0
-  // Phase 4fix18a: Gate cross-bank dual probe on filterMayHitLe16 (both banks <=16 uops) + s2_ready to kill partial-drop F1 flushes on >16-uop FP loops (lbm/leslie/bwaves/soplex)
-  tcFastS0Bank1Fire  := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && (tcFastS0Bank0 =/= tcFastS0Bank1) && tcFastS0MayHitLe16_0 && tcFastS0MayHitLe16_1 && s2_ready
-  // Phase 3.6 / 4fix18a: Gate Same-PC 2x replay on filterMayHitLe16_0 + s2_ready
-  tcFastS0SamePcFire := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && tcFastS0SamePcAllowed && tcFastS0MayHitLe16_0 && s2_ready
+  tcFastS0Bank1Fire  := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && (tcFastS0Bank0 =/= tcFastS0Bank1) && tcFastS0MayHit1
+  // Phase 3.6: Gate Same-PC 2x replay on s2_ready so IBuffer backpressure never inflates tc_s1_hold
+  tcFastS0SamePcFire := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && tcFastS0SamePcAllowed && s2_ready
   tcFastS0Fire1      := tcFastS0Bank1Fire || tcFastS0SamePcFire
   tcFastS0Squash     := false.B
 
@@ -952,7 +949,6 @@ class Ifu(implicit p: Parameters) extends IfuModule
   XSPerfAccumulate("tc_fast_dual_probe", tcFastS0Fire1)
   XSPerfAccumulate("tc_fast_hit_consume", tcFastS15Fire)
   XSPerfAccumulate("tc_fast_dual_consume", tcFastS15DualFire)
-  XSPerfAccumulate("tc_fast_partial_drop", tcFastS15PartialDrop)
   XSPerfAccumulate("tc_fast_miss", tcFastS15Miss0)
   XSPerfAccumulate("tc_fast_to_ibuffer", io.toIBuffer.fire && s2_tcFastValid)
   XSPerfAccumulate("tc_fast_dual_to_ibuffer", io.toIBuffer.fire && s2_tcFastValid && s2_tcFastDual)

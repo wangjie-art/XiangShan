@@ -313,8 +313,7 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     Mux1H(s2_semBankMask, semPpuPredSram.map(_.io.r.resp.data)),
     RegNext(s1_fire && s1_semPpuValid, init = false.B)
   )
-  // Phase 4fix18a: Restore un-gated SemPpu (17a |ctr|>=8 gate starved 50k SC sum & hurt SC 0.2188%->0.2233%)
-  private val s2_semPpuRawTaken = VecInit(s2_semPpuResp.map(_.ctr.value >= 0.S))
+  // Phase 4fix14a: Restore full un-gated 16-bit PPU weight (72% flip_sc in 12b) on 512-set table
   private val s2_semPpuPercsum = VecInit.tabulate(NumWays) { w =>
     Mux(s2_semBrOpHitMask(w), getPercsum(s2_semPpuResp(w).ctr.value), 0.S((CtrWidth + 1).W))
   }
@@ -354,7 +353,7 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val s2_imliPred    = s2_wayIdx.map(wayIdx => s2_imliPercsum(wayIdx) >= 0.S)       // for performance counter
   private val s2_biasPred    = s2_biasWayIdx.map(biasIdx => s2_biasPercsum(biasIdx) >= 0.S) // for performance counter
   private val s2_semCrcuPred = s2_wayIdx.map(wayIdx => s2_semCrcuRawTaken(wayIdx))          // true raw CRCU sign for telemetry
-  private val s2_semPpuPred  = s2_wayIdx.map(wayIdx => s2_semPpuRawTaken(wayIdx))          // true raw PPU sign for telemetry
+  private val s2_semPpuPred  = s2_wayIdx.map(wayIdx => s2_semPpuPercsum(wayIdx) >= 0.S)     // for performance counter
 
   private val s2_totalPercsumAll = VecInit(s2_biasPercsum.zipWithIndex.map {
     case (biasPercsum, wayIdx) =>

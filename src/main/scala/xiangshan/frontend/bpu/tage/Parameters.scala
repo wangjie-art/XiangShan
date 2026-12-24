@@ -24,8 +24,8 @@ case class TageParameters(
     TableInfos: Seq[TageTableInfo] = Seq(
       // TageTableInfo(Size, NumWays, HistoryLength)
       // Size = NumSets * NumWays * NumBanks
-      // Phase 4fix16a: Restore 14b 12-table Bank-Dense TAGE sweet spot (45,056 entries, history 4..950, ratio ~1.63)
-      // Avoids 14-table 50k SimPoint warmup dilution while preserving 512/256-set 4-bank SRAM depth for 3.0 GHz STA
+      // Phase 4fix14b: SEMANTAGE Bank-Dense 12-table TAGE (45,056 entries, +37.5% capacity, history 4..950, ratio ~1.63)
+      // Aligns with SEMANTAGE +33.3% bank density; keeps 512/256-set 4-bank SRAM depth for 3.0 GHz STA (NumTables=12 <= 15)
       new TageTableInfo(4096, 2, 4),
       new TageTableInfo(4096, 2, 7),
       new TageTableInfo(4096, 2, 12),
