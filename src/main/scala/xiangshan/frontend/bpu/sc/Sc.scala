@@ -361,31 +361,66 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
       biasPercsum +& s2_sumPercsum(idx)
   }.grouped(BiasTableNumWays / NumWays).toSeq.map(group => VecInit(group)))
 
-  private val Seq(s2_sumAboveThresholdShift1All, s2_sumAboveThresholdShift2All, s2_sumAboveThresholdShift3All) =
-    Seq(4, 5, 6).map(shiftRight =>
-      VecInit(s2_totalPercsumAll.zipWithIndex.map { case (vec, idx) =>
-        VecInit(vec.map(percsum =>
-          aboveThreshold(percsum, scThreshold(idx).value >> shiftRight)
-        ))
-      })
-    )
+  // Threshold comparisons are computed on post-H2P s2_totalPercsum below
 
-  private val s2_totalPercsum = VecInit(s2_wayIdx.zip(s2_biasIdxLowBits).map { case (wayIdx, lowBits) =>
+  /*
+   *  Phase 4fix20a: Pure-FF H2P-Only Local-History Statistical Corrector
+   *  - 64 entries x 8 patterns (3-bit per-branch local outcome history) x 6-bit signed counter
+   *  - Zero SRAM, zero backend wires, 3.0 GHz clean pure-FF lookup in S2
+   *  - Allocates strictly on mispredicting conditional branches (H2P-only) to avoid aliasing
+   */
+  private val H2pEntries = 64
+  private val H2pIdxBits = log2Ceil(H2pEntries)
+  private val H2pTagBits = 12
+  private val H2pHistLen = 3
+  private def h2pIdxOf(startPc: UInt, cfiPos: UInt): UInt = {
+    val p   = startPc(15, 2)
+    val pos = cfiPos.pad(4)(3, 0)
+    (p(5, 0) ^ p(11, 6) ^ Cat(0.U(2.W), pos))(H2pIdxBits - 1, 0)
+  }
+  private def h2pTagOf(startPc: UInt, cfiPos: UInt): UInt = {
+    Cat(startPc(15, 8), cfiPos.pad(4)(3, 0))
+  }
+  private val h2pValid = RegInit(VecInit.fill(H2pEntries)(false.B))
+  private val h2pTag   = RegInit(VecInit.fill(H2pEntries)(0.U(H2pTagBits.W)))
+  private val h2pHist  = RegInit(VecInit.fill(H2pEntries)(0.U(H2pHistLen.W)))
+  private val h2pCtr   = RegInit(VecInit.fill(H2pEntries)(VecInit.fill(1 << H2pHistLen)(0.S(6.W))))
+
+  private val s2_h2pHit = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val s2_h2pContrib = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
+  private val s2_h2pPercsum = WireInit(VecInit.fill(NumBtbResultEntries)(0.S(7.W)))
+  for (i <- 0 until NumBtbResultEntries) {
+    val idx    = h2pIdxOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
+    val tag    = h2pTagOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
+    val hit    = SemEnable.B && s2_hitMask(i) && h2pValid(idx) && (h2pTag(idx) === tag)
+    val ctr    = h2pCtr(idx)(h2pHist(idx))
+    val strong = (ctr >= 6.S) || (ctr <= -6.S)
+    s2_h2pHit(i)     := hit
+    s2_h2pContrib(i) := hit && strong
+    s2_h2pPercsum(i) := Mux(hit && strong, Cat(ctr, 0.U(1.W)).asSInt, 0.S(7.W))
+  }
+
+  private val s2_totalPercsumBase = VecInit(s2_wayIdx.zip(s2_biasIdxLowBits).map { case (wayIdx, lowBits) =>
     s2_totalPercsumAll(wayIdx)(lowBits)
   })
-  private val s2_noSpePred = VecInit(s2_totalPercsum.zip(s2_wayIdx).map { case (tot, wayIdx) =>
+  private val s2_totalPercsum = VecInit.tabulate(NumBtbResultEntries) { i =>
+    s2_totalPercsumBase(i) +& s2_h2pPercsum(i)
+  }
+  private val s2_noSpePred = VecInit(s2_totalPercsumBase.zip(s2_wayIdx).map { case (tot, wayIdx) =>
     (tot -& (s2_semCrcuPercsum(wayIdx) +& s2_semPpuPercsum(wayIdx))) >= 0.S
   })
 
-  private val s2_sumAboveThresholdShift1 = VecInit(s2_wayIdx.zip(s2_biasIdxLowBits).map { case (wayIdx, lowBits) =>
-    s2_sumAboveThresholdShift1All(wayIdx)(lowBits)
-  })
-  private val s2_sumAboveThresholdShift2 = VecInit(s2_wayIdx.zip(s2_biasIdxLowBits).map { case (wayIdx, lowBits) =>
-    s2_sumAboveThresholdShift2All(wayIdx)(lowBits)
-  })
-  private val s2_sumAboveThresholdShift3 = VecInit(s2_wayIdx.zip(s2_biasIdxLowBits).map { case (wayIdx, lowBits) =>
-    s2_sumAboveThresholdShift3All(wayIdx)(lowBits)
-  })
+  private val s2_sumAboveThresholdShift1 = VecInit.tabulate(NumBtbResultEntries) { i =>
+    aboveThreshold(s2_totalPercsum(i), scThreshold(s2_wayIdx(i)).value >> 4)
+  }
+  private val s2_sumAboveThresholdShift2 = VecInit.tabulate(NumBtbResultEntries) { i =>
+    aboveThreshold(s2_totalPercsum(i), scThreshold(s2_wayIdx(i)).value >> 5)
+  }
+  private val s2_sumAboveThresholdShift3 = VecInit.tabulate(NumBtbResultEntries) { i =>
+    aboveThreshold(s2_totalPercsum(i), scThreshold(s2_wayIdx(i)).value >> 6)
+  }
+  XSPerfAccumulate("sc_h2p_pred_hit", s2_fire && s2_h2pHit.reduce(_ || _))
+  XSPerfAccumulate("sc_h2p_pred_contrib", s2_fire && s2_h2pContrib.reduce(_ || _))
 
   require(
     NumBtbResultEntries == s2_mbtbResult.length,
@@ -627,6 +662,43 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val t1_writeValidVecReg = RegEnable(t0_writeValidVec, t0_fire)
   private val t1_writeValidVec    = VecInit(t1_writeValidVecReg.map(_ && t1_fire))
   private val t1_writeValid       = t1_writeValidVec.reduce(_ || _)
+
+  // Phase 4fix20a: Train pure-FF H2P-only local-history corrector in T1
+  private val t1_h2pHitAny   = WireInit(false.B)
+  private val t1_h2pAllocAny = WireInit(false.B)
+  when(SemEnable.B && t1_fire) {
+    for (i <- 0 until ResolveEntryBranchNumber) {
+      val predIdx = t1_branchesScIdxVec(i)
+      val valid   = t1_writeValidVec(i)
+      val taken   = t1_writeTakenVec(i)
+      val mispred = (t1_meta.tagePred(predIdx) =/= taken) || (t1_meta.scPred(predIdx) =/= taken)
+      val idx     = h2pIdxOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
+      val tag     = h2pTagOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
+      val hit     = h2pValid(idx) && (h2pTag(idx) === tag)
+      val hist    = h2pHist(idx)
+      val oldCtr  = h2pCtr(idx)(hist)
+      val nextCtr = Mux(
+        taken,
+        Mux(oldCtr === 31.S(6.W), 31.S(6.W), oldCtr + 1.S(6.W)),
+        Mux(oldCtr === -32.S(6.W), -32.S(6.W), oldCtr - 1.S(6.W))
+      )
+      when(valid && hit) {
+        t1_h2pHitAny      := true.B
+        h2pCtr(idx)(hist) := nextCtr
+        h2pHist(idx)      := Cat(hist(H2pHistLen - 2, 0), taken)
+      }.elsewhen(valid && mispred) {
+        t1_h2pAllocAny := true.B
+        h2pValid(idx)  := true.B
+        h2pTag(idx)    := tag
+        h2pHist(idx)   := Cat(0.U((H2pHistLen - 1).W), taken)
+        for (p <- 0 until (1 << H2pHistLen)) {
+          h2pCtr(idx)(p) := 0.S(6.W)
+        }
+      }
+    }
+  }
+  XSPerfAccumulate("sc_h2p_train_hit", t1_h2pHitAny)
+  XSPerfAccumulate("sc_h2p_train_alloc", t1_h2pAllocAny)
 
   require(
     t1_branchesWayIdxVec(0).getWidth == log2Ceil(NumWays),
