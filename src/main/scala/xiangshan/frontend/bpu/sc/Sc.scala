@@ -388,16 +388,16 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
 
   private val s2_h2pHit = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val s2_h2pContrib = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
-  private val s2_h2pPercsum = WireInit(VecInit.fill(NumBtbResultEntries)(0.S(6.W)))
+  private val s2_h2pPercsum = WireInit(VecInit.fill(NumBtbResultEntries)(0.S(7.W)))
   for (i <- 0 until NumBtbResultEntries) {
     val idx    = h2pIdxOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
     val tag    = h2pTagOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
     val hit    = SemEnable.B && s2_hitMask(i) && h2pValid(idx) && (h2pTag(idx) === tag)
     val ctr    = h2pCtr(idx)(h2pHist(idx))
-    val strong = (ctr >= 8.S) || (ctr <= -8.S)
+    val strong = (ctr >= 6.S) || (ctr <= -6.S)
     s2_h2pHit(i)     := hit
     s2_h2pContrib(i) := hit && strong
-    s2_h2pPercsum(i) := Mux(hit && strong, ctr, 0.S(6.W))
+    s2_h2pPercsum(i) := Mux(hit && strong, Cat(ctr, 0.U(1.W)).asSInt, 0.S(7.W))
   }
 
   private val s2_totalPercsumBase = VecInit(s2_wayIdx.zip(s2_biasIdxLowBits).map { case (wayIdx, lowBits) =>
@@ -406,7 +406,7 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val s2_totalPercsum = VecInit.tabulate(NumBtbResultEntries) { i =>
     s2_totalPercsumBase(i) +& s2_h2pPercsum(i)
   }
-  private val s2_noSpePred = VecInit(s2_totalPercsum.zip(s2_wayIdx).map { case (tot, wayIdx) =>
+  private val s2_noSpePred = VecInit(s2_totalPercsumBase.zip(s2_wayIdx).map { case (tot, wayIdx) =>
     (tot -& (s2_semCrcuPercsum(wayIdx) +& s2_semPpuPercsum(wayIdx))) >= 0.S
   })
 
@@ -663,45 +663,36 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val t1_writeValidVec    = VecInit(t1_writeValidVecReg.map(_ && t1_fire))
   private val t1_writeValid       = t1_writeValidVec.reduce(_ || _)
 
-  // Phase 4fix20b: Train pure-FF H2P-only local-history corrector in T1
-  // - Unconditional local-history shift + counter update on every committed conditional H2P hit
-  // - Allocate strictly on real final-prediction mispredicts with strong-entry anti-thrash guard
+  // Phase 4fix20a: Train pure-FF H2P-only local-history corrector in T1
   private val t1_h2pHitAny   = WireInit(false.B)
   private val t1_h2pAllocAny = WireInit(false.B)
   when(SemEnable.B && t1_fire) {
     for (i <- 0 until ResolveEntryBranchNumber) {
-      val predIdx     = t1_branchesScIdxVec(i)
-      val condValid   = t1_branches(i).valid && t1_branches(i).bits.attribute.isConditional &&
-        t1_branchesScIdxHitVec(i) && t1_meta.tagePredValid(predIdx)
-      val taken       = t1_writeTakenVec(i)
-      val finalPred   = Mux(t1_meta.useScPred(predIdx), t1_meta.scPred(predIdx), t1_meta.tagePred(predIdx))
-      val realMispred = finalPred =/= taken
-      val idx         = h2pIdxOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
-      val tag         = h2pTagOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
-      val hit         = h2pValid(idx) && (h2pTag(idx) === tag)
-      val hist        = h2pHist(idx)
-      val oldCtr      = h2pCtr(idx)(hist)
-      val nextCtr     = Mux(
+      val predIdx = t1_branchesScIdxVec(i)
+      val valid   = t1_writeValidVec(i)
+      val taken   = t1_writeTakenVec(i)
+      val mispred = (t1_meta.tagePred(predIdx) =/= taken) || (t1_meta.scPred(predIdx) =/= taken)
+      val idx     = h2pIdxOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
+      val tag     = h2pTagOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
+      val hit     = h2pValid(idx) && (h2pTag(idx) === tag)
+      val hist    = h2pHist(idx)
+      val oldCtr  = h2pCtr(idx)(hist)
+      val nextCtr = Mux(
         taken,
         Mux(oldCtr === 31.S(6.W), 31.S(6.W), oldCtr + 1.S(6.W)),
         Mux(oldCtr === -32.S(6.W), -32.S(6.W), oldCtr - 1.S(6.W))
       )
-      val slotStrong  = h2pValid(idx) && ((oldCtr >= 8.S) || (oldCtr <= -8.S))
-      when(condValid && hit) {
+      when(valid && hit) {
         t1_h2pHitAny      := true.B
         h2pCtr(idx)(hist) := nextCtr
         h2pHist(idx)      := Cat(hist(H2pHistLen - 2, 0), taken)
-      }.elsewhen(condValid && realMispred) {
-        when(!slotStrong) {
-          t1_h2pAllocAny := true.B
-          h2pValid(idx)  := true.B
-          h2pTag(idx)    := tag
-          h2pHist(idx)   := Cat(0.U((H2pHistLen - 1).W), taken)
-          for (p <- 0 until (1 << H2pHistLen)) {
-            h2pCtr(idx)(p) := 0.S(6.W)
-          }
-        }.otherwise {
-          h2pCtr(idx)(hist) := Mux(oldCtr > 0.S, oldCtr - 1.S(6.W), oldCtr + 1.S(6.W))
+      }.elsewhen(valid && mispred) {
+        t1_h2pAllocAny := true.B
+        h2pValid(idx)  := true.B
+        h2pTag(idx)    := tag
+        h2pHist(idx)   := Cat(0.U((H2pHistLen - 1).W), taken)
+        for (p <- 0 until (1 << H2pHistLen)) {
+          h2pCtr(idx)(p) := 0.S(6.W)
         }
       }
     }
