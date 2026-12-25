@@ -162,7 +162,7 @@ case class XSCoreParameters
     *      TODO: separate Stream and Stride prefetcher in the future.
     */
   prefetcher: Seq[PrefetcherParams] = Seq(StreamStrideParams(), BertiParams(), SMSParams()),
-  modeStrideBerti: Int = 0b01, // 00 bothOff, 01 strideOnBertiOff, 10 strideOffBertiOn, 11 bothOn
+  modeStrideBerti: Int = 0b11, // Phase 5a (Pillar 3): bothOn (Stream + Stride + Berti timely L1D local-delta prefetcher)
   IfuRedirectNum: Int = 1,
   LoadPipelineWidth: Int = 3,
   StorePipelineWidth: Int = 2,
@@ -196,7 +196,7 @@ case class XSCoreParameters
   EnableUncacheWriteOutstanding: Boolean = false,
   EnableHardwareStoreMisalign: Boolean = true,
   EnableHardwareLoadMisalign: Boolean = true,
-  EnableStorePrefetchAtIssue: Boolean = false,
+  EnableStorePrefetchAtIssue: Boolean = true, // Phase 5a (Pillar 3): Send M_PFW on store miss at issue (0 extra pcMem ports)
   EnableStorePrefetchAtCommit: Boolean = false,
   EnableAtCommitMissTrigger: Boolean = true,
   EnableStorePrefetchSMS: Boolean = false,

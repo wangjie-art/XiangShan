@@ -112,6 +112,85 @@ class Rename(implicit p: Parameters) extends XSModule with HasCircularQueuePtrHe
   // io alias
   private val dispatchCanAcc = io.out.head.ready
 
+  // Phase 5a (Pillar 2): Selective ~1% H2P Branch + 1-Hop Load/ALU Producer Critical-Slice Tracker (~1024 FFs, 0 SRAM)
+  class H2pRecentBrEntry extends Bundle {
+    val valid     = Bool()
+    val ftqOffset = UInt(FetchBlockInstOffsetWidth.W)
+    val brSig     = UInt(6.W)
+    val prod0Sig  = UInt(6.W)
+    val prod1Sig  = UInt(6.W)
+  }
+  private val h2pLastProdSig   = RegInit(VecInit(Seq.fill(32)(0.U(6.W))))
+  private val h2pRecentBrTable = RegInit(VecInit(Seq.fill(32)(0.U.asTypeOf(new H2pRecentBrEntry))))
+  private val h2pBrFilter      = RegInit(VecInit(Seq.fill(64)(0.U(2.W))))
+  private val h2pProdFilter    = RegInit(VecInit(Seq.fill(64)(0.U(2.W))))
+  private val h2pDecayCnt      = RegInit(0.U(12.W))
+  private val h2pDecayPtr      = RegInit(0.U(6.W))
+  h2pDecayCnt := h2pDecayCnt + 1.U
+  when(h2pDecayCnt === 0.U) {
+    h2pDecayPtr := h2pDecayPtr + 1.U
+    when(h2pBrFilter(h2pDecayPtr) =/= 0.U) {
+      h2pBrFilter(h2pDecayPtr) := h2pBrFilter(h2pDecayPtr) - 1.U
+    }
+    when(h2pProdFilter(h2pDecayPtr) =/= 0.U) {
+      h2pProdFilter(h2pDecayPtr) := h2pProdFilter(h2pDecayPtr) - 1.U
+    }
+  }
+
+  private val h2pMispredValid = io.redirect.valid && io.redirect.bits.isMisPred
+  private val h2pMispredSlot  = io.redirect.bits.ftqIdx.value(4, 0)
+  private val h2pMispredEntry = h2pRecentBrTable(h2pMispredSlot)
+  private val h2pMispredMatch = h2pMispredValid && h2pMispredEntry.valid && (h2pMispredEntry.ftqOffset === io.redirect.bits.ftqOffset)
+  when(h2pMispredMatch) {
+    h2pBrFilter(h2pMispredEntry.brSig) := 3.U
+    when(h2pMispredEntry.prod0Sig =/= 0.U) {
+      h2pProdFilter(h2pMispredEntry.prod0Sig) := 3.U
+    }
+    when(h2pMispredEntry.prod1Sig =/= 0.U) {
+      h2pProdFilter(h2pMispredEntry.prod1Sig) := 3.U
+    }
+  }
+  XSPerfAccumulate("h2p_crit_mispred_matched", h2pMispredMatch)
+
+  private val h2pLaneBrSig   = Wire(Vec(RenameWidth, UInt(6.W)))
+  private val h2pLaneProdSig = Wire(Vec(RenameWidth, UInt(6.W)))
+  private val h2pLaneIsCrit  = Wire(Vec(RenameWidth, Bool()))
+  for (k <- 0 until RenameWidth) {
+    val inK      = io.in(k).bits
+    val lsrc0Idx = inK.lsrc(0)(4, 0)
+    val lsrc1Idx = inK.lsrc(1)(4, 0)
+    val ldestIdx = inK.ldest(4, 0)
+    val pcHash6  = inK.foldpc(5, 0) ^ inK.foldpc(MemPredPCWidth - 1, MemPredPCWidth - 6)
+    val bSigRaw  = pcHash6
+    val pSigRaw  = pcHash6
+    val bSig     = Mux(bSigRaw === 0.U, 1.U(6.W), bSigRaw)
+    val pSig     = Mux(pSigRaw === 0.U, 1.U(6.W), pSigRaw)
+    h2pLaneBrSig(k)   := bSig
+    h2pLaneProdSig(k) := pSig
+
+    val isBrhK     = FuType.isBrh(inK.fuType)
+    val isIntProdK = inK.rfWen && (ldestIdx =/= 0.U) && ((inK.fuType === FuType.alu.U) || FuType.isLoad(inK.fuType))
+    val brCritK    = isBrhK && (h2pBrFilter(bSig) >= 2.U)
+    val prodCritK  = isIntProdK && (h2pProdFilter(pSig) >= 2.U)
+    h2pLaneIsCrit(k) := brCritK || prodCritK
+
+    when(io.out(k).fire) {
+      when(isIntProdK) {
+        h2pLastProdSig(ldestIdx) := pSig
+      }
+      when(isBrhK) {
+        val brSlot = inK.ftqPtr.value(4, 0)
+        h2pRecentBrTable(brSlot).valid     := true.B
+        h2pRecentBrTable(brSlot).ftqOffset := inK.ftqOffset
+        h2pRecentBrTable(brSlot).brSig     := bSig
+        h2pRecentBrTable(brSlot).prod0Sig  := Mux(SrcType.isXp(inK.srcType(0)) && (lsrc0Idx =/= 0.U), h2pLastProdSig(lsrc0Idx), 0.U)
+        h2pRecentBrTable(brSlot).prod1Sig  := Mux(SrcType.isXp(inK.srcType(1)) && (lsrc1Idx =/= 0.U), h2pLastProdSig(lsrc1Idx), 0.U)
+      }
+    }
+  }
+  XSPerfAccumulate("h2p_crit_uop_tagged", PopCount(io.out.zip(h2pLaneIsCrit).map { case (o, c) => o.fire && c }))
+
+
   val compressUnit = Module(new CompressUnit())
   // create free list and rat
   val intFreeList = Module(new StdFreeList(IntPhyRegs - 1, 1, Reg_I, RabCommitWidth, IntLogicRegs, false))
@@ -507,6 +586,7 @@ class Rename(implicit p: Parameters) extends XSModule with HasCircularQueuePtrHe
     })).asFormer
     uops(i).robIdx.isFormer := slotIsFormer(i)
     uops(i).chanelIdx := i.U
+    uops(i).isH2pCrit := h2pLaneIsCrit(i)
     uops(i).firstUop := io.in(i).bits.firstUop && isEntryHeadLane(i)
     uops(i).lastUop := io.in(i).bits.lastUop && isEntryTailLane(i)
     val formerMask = formerSlotMaskVec(i)

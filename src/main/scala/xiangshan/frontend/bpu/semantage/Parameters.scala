@@ -20,10 +20,10 @@ case class SemantageParameters(
     EnableTcTrueBypass:       Boolean = true,
     EnableWayLookupBypass:    Boolean = false, // Phase 2.5: disabled for 3.0 GHz STA (eliminates Meta/ITLB->DataSRAM comb path)
     EnablePredecAutoRepair:   Boolean = true,
-    EnableMacroBtb:           Boolean = false, // Phase 4fix9: A/B disable MacroBtb (0.54% active @50k, 0% @500k)
+    EnableMacroBtb:           Boolean = true,  // Phase 5a (Pillar 1): Enable 2-Taken MacroBtb with conditional+direct PHR/GHR sync
 
-    // Phase 4 (Scheme A): 3-Taken Macro-Block BTB (128 entries, 1W pcMem compatible)
-    MacroBtbSets:      Int = 64,
+    // Phase 5a (Pillar 1): 2-Taken Macro-Block BTB (128 sets x 2 ways = 256 entries, 1R1W SRAM, 3.0 GHz STA clean)
+    MacroBtbSets:      Int = 128,
     MacroBtbWays:      Int = 2,
     MacroBtbTagBits:   Int = 14,
     MacroBtbConfWidth: Int = 4,

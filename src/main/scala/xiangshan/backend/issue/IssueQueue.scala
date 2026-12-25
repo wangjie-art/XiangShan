@@ -312,6 +312,7 @@ class IssueQueueImp(implicit p: Parameters, params: IssueBlockParams) extends XS
       enq.valid                                                 := s0_doEnqSelValidVec(enqIdx)
       enq.bits.status.robIdx                                    := s0_enqBits(enqIdx).robIdx
       enq.bits.status.chanelIdx                                 := s0_enqBits(enqIdx).chanelIdx
+      enq.bits.status.isH2pCrit                                 := s0_enqBits(enqIdx).isH2pCrit
       enq.bits.status.fuType                                    := IQFuType.readFuType(VecInit(s0_enqBits(enqIdx).fuType.asBools), params.getFuCfgs.map(_.fuType))
       val numLsrc = s0_enqBits(enqIdx).srcType.size.min(enq.bits.status.srcStatus.map(_.srcType).size)
       for(j <- 0 until numLsrc) {
@@ -456,8 +457,13 @@ class IssueQueueImp(implicit p: Parameters, params: IssueBlockParams) extends XS
     merge := mergeVlWbBusy
   }
 
+  // Phase 5a (Pillar 2): Selective ~1% H2P Critical-Slice IQ Priority (zero starvation on 97%+ normal uops)
+  private val isH2pCritMask = entries.io.isH2pCrit
   deqCanIssue.zipWithIndex.foreach { case (req, i) =>
-    req := canIssueMergeAllBusy(i) & VecInit(deqCanAcceptVec(i)).asUInt
+    val rawReq  = canIssueMergeAllBusy(i) & VecInit(deqCanAcceptVec(i)).asUInt
+    val critReq = rawReq & isH2pCritMask
+    req := Mux(critReq.orR, critReq, rawReq)
+    XSPerfAccumulate(s"iq_h2p_crit_override_$i", critReq.orR && (rawReq =/= critReq))
   }
   dontTouch(fuTypeVec)
   dontTouch(canIssueMergeAllBusy)

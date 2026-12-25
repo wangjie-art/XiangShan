@@ -299,6 +299,7 @@ object Bundles {
     val pdestVl = UInt(VlPhyRegIdxWidth.W)
     val robIdx = new RobPtr
     val chanelIdx = UInt(log2Up(RenameWidth).W) // TODO: move it to dispatchOut
+    val isH2pCrit = Bool()
     val dirtyFs = Bool()
     val dirtyVs = Bool()
     val traceBlockInPipe = new TracePipe(IretireWidthEncoded)
@@ -423,6 +424,7 @@ object Bundles {
     val oldVType = VType()
     val robIdx = new RobPtr
     val chanelIdx = UInt(log2Up(RenameWidth).W)
+    val isH2pCrit = Bool()
     val numLsElem = NumLsElem()
     val rasAction = BranchAttribute.RasAction()
     // for mdp
@@ -484,6 +486,7 @@ object Bundles {
     // from rename
     val robIdx    = new RobPtr
     val chanelIdx = UInt(log2Up(RenameWidth).W)
+    val isH2pCrit = Bool()
     val psrc      = Vec(numSrc, UInt(PhyRegIdxWidth.W))
     val psrcV0    = Option.when(params.readV0Rf)(UInt(V0PhyRegIdxWidth.W))
     val psrcVl    = Option.when(params.readVlRf)(UInt(VlPhyRegIdxWidth.W))
