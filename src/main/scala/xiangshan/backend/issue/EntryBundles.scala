@@ -20,7 +20,6 @@ object EntryBundles extends HasCircularQueuePtrHelper {
     //basic status
     val robIdx                = new RobPtr
     val chanelIdx             = UInt(log2Up(RenameWidth).W)
-    val isH2pCrit             = Bool()
     val fuType                = IQFuType()
     //src status
     val srcStatus             = Vec(params.numRegSrc, new SrcStatus)
@@ -164,7 +163,6 @@ object EntryBundles extends HasCircularQueuePtrHelper {
     val canIssue              = Output(Bool())
     val srcReady              = Output(Bool())
     val fuType                = Output(FuType())
-    val isH2pCrit             = Output(Bool())
     val robIdx                = Output(new RobPtr)
     // for enq.ready
     val validRegNext          = Output(Bool())
@@ -349,7 +347,6 @@ object EntryBundles extends HasCircularQueuePtrHelper {
     val stIssueCancel                                  = false.B
     entryUpdate.status.robIdx                         := status.robIdx
     entryUpdate.status.chanelIdx                      := status.chanelIdx
-    entryUpdate.status.isH2pCrit                      := status.isH2pCrit
     entryUpdate.status.fuType                         := IQFuType.readFuType(status.fuType, params.getFuCfgs.map(_.fuType))
     entryUpdate.status.srcStatus.zip(status.srcStatus).zipWithIndex.foreach { case ((srcStatusNext, srcStatus), srcIdx) =>
       val srcLoadCancel = common.srcLoadCancelVec(srcIdx)
@@ -481,7 +478,6 @@ object EntryBundles extends HasCircularQueuePtrHelper {
     commonOut.debugSrcReady.foreach(_                 := entryReg.status.srcReady)
     commonOut.srcReady                                := common.canIssue
     commonOut.fuType                                  := IQFuType.readFuType(status.fuType, params.getFuCfgs.map(_.fuType)).asUInt
-    commonOut.isH2pCrit                               := status.isH2pCrit
     commonOut.robIdx                                  := status.robIdx
     commonOut.isFirstIssue                            := status.firstIssue
     commonOut.entry.valid                             := validReg

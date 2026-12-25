@@ -79,14 +79,6 @@ class BranchUnit(cfg: FuConfig)(implicit p: Parameters) extends FuncUnit(cfg) {
   io.toFrontendBJUResolve.get.bits.mispredict := isMisPred
   io.toFrontendBJUResolve.get.bits.attribute.branchType := BranchAttribute.BranchType.Conditional
   io.toFrontendBJUResolve.get.bits.attribute.rasAction := 0.U
-  // Phase 4fix21b: 3-bit resolve-time operand value signature (0 live bypass, slow Resolve path)
-  val brSrc0      = io.in.bits.data.src(0)
-  val brSrc1      = io.in.bits.data.src(1)
-  val brDiff      = brSrc0 - brSrc1
-  val brNearZero  = (brDiff(XLEN - 1, 3) === 0.U) || brDiff(XLEN - 1, 3).andR
-  val brDiffSign  = brDiff(XLEN - 1)
-  val brLowParity = brSrc0(0) ^ brSrc1(0)
-  io.toFrontendBJUResolve.get.bits.valSig := Cat(brNearZero, brDiffSign, brLowParity)
   io.toFrontendBJUResolve.get.bits.debug_isRVC.foreach(_ := io.in.bits.ctrl.isRVC.get)
   connect0LatencyCtrlSingal
 }
