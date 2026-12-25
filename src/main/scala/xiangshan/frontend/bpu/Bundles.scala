@@ -280,6 +280,7 @@ class BranchInfo(implicit p: Parameters) extends BpuBundle with HalfAlignHelper 
   val cfiPosition: UInt            = UInt(CfiPositionWidth.W)
   val attribute:   BranchAttribute = new BranchAttribute
   val mispredict:  Bool            = Bool()
+  val valSig:      UInt            = UInt(3.W)
 
   val debug_realCfiPc: Option[UInt] = Option.when(!env.FPGAPlatform)(UInt(VAddrBits.W))
 
@@ -290,6 +291,7 @@ class BranchInfo(implicit p: Parameters) extends BpuBundle with HalfAlignHelper 
     this.cfiPosition := getAlignedPosition(resolve.pc, resolve.ftqOffset)._1
     this.attribute   := resolve.attribute
     this.mispredict  := resolve.mispredict
+    this.valSig      := resolve.valSig
 
     if (!env.FPGAPlatform) {
       this.debug_realCfiPc.get := getRealCfiPcFromOffset(
@@ -307,6 +309,7 @@ class BranchInfo(implicit p: Parameters) extends BpuBundle with HalfAlignHelper 
     this.cfiPosition := prediction.cfiPosition
     this.attribute   := prediction.attribute
     this.mispredict  := hasOverride
+    this.valSig      := 0.U
     // not available
     this.debug_realCfiPc.foreach(_ := DontCare)
   }

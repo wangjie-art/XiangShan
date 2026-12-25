@@ -279,6 +279,7 @@ class Resolve(implicit p: Parameters) extends XSBundle {
   val taken: Bool = Bool()
   val mispredict: Bool = Bool()
   val attribute: BranchAttribute = new BranchAttribute
+  val valSig: UInt = UInt(3.W)
   val debug_isRVC: Option[Bool] = Option.when(!env.FPGAPlatform)(Bool())
 }
 

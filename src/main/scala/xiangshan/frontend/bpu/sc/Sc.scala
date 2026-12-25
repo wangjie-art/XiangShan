@@ -381,10 +381,11 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private def h2pTagOf(startPc: UInt, cfiPos: UInt): UInt = {
     Cat(startPc(15, 8), cfiPos.pad(4)(3, 0))
   }
-  private val h2pValid = RegInit(VecInit.fill(H2pEntries)(false.B))
-  private val h2pTag   = RegInit(VecInit.fill(H2pEntries)(0.U(H2pTagBits.W)))
-  private val h2pHist  = RegInit(VecInit.fill(H2pEntries)(0.U(H2pHistLen.W)))
-  private val h2pCtr   = RegInit(VecInit.fill(H2pEntries)(VecInit.fill(1 << H2pHistLen)(0.S(6.W))))
+  private val h2pValid  = RegInit(VecInit.fill(H2pEntries)(false.B))
+  private val h2pTag    = RegInit(VecInit.fill(H2pEntries)(0.U(H2pTagBits.W)))
+  private val h2pHist   = RegInit(VecInit.fill(H2pEntries)(0.U(H2pHistLen.W)))
+  private val h2pValSig = RegInit(VecInit.fill(H2pEntries)(0.U(H2pHistLen.W)))
+  private val h2pCtr    = RegInit(VecInit.fill(H2pEntries)(VecInit.fill(1 << H2pHistLen)(0.S(6.W))))
 
   private val s2_h2pHit = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val s2_h2pContrib = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
@@ -393,7 +394,8 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     val idx    = h2pIdxOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
     val tag    = h2pTagOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
     val hit    = SemEnable.B && s2_hitMask(i) && h2pValid(idx) && (h2pTag(idx) === tag)
-    val ctr    = h2pCtr(idx)(h2pHist(idx))
+    val pat    = h2pHist(idx) ^ h2pValSig(idx)
+    val ctr    = h2pCtr(idx)(pat)
     val strong = (ctr >= 6.S) || (ctr <= -6.S)
     s2_h2pHit(i)     := hit
     s2_h2pContrib(i) := hit && strong
@@ -663,37 +665,46 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val t1_writeValidVec    = VecInit(t1_writeValidVecReg.map(_ && t1_fire))
   private val t1_writeValid       = t1_writeValidVec.reduce(_ || _)
 
-  // Phase 4fix20a: Train pure-FF H2P-only local-history corrector in T1
+  // Phase 4fix21b: Train pure-FF H2P-only local-history + resolve-time value-signature corrector in T1
   private val t1_h2pHitAny   = WireInit(false.B)
   private val t1_h2pAllocAny = WireInit(false.B)
   when(SemEnable.B && t1_fire) {
     for (i <- 0 until ResolveEntryBranchNumber) {
-      val predIdx = t1_branchesScIdxVec(i)
-      val valid   = t1_writeValidVec(i)
-      val taken   = t1_writeTakenVec(i)
-      val mispred = (t1_meta.tagePred(predIdx) =/= taken) || (t1_meta.scPred(predIdx) =/= taken)
-      val idx     = h2pIdxOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
-      val tag     = h2pTagOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
-      val hit     = h2pValid(idx) && (h2pTag(idx) === tag)
-      val hist    = h2pHist(idx)
-      val oldCtr  = h2pCtr(idx)(hist)
-      val nextCtr = Mux(
+      val predIdx   = t1_branchesScIdxVec(i)
+      val valid     = t1_writeValidVec(i)
+      val condValid = t1_branches(i).valid && t1_branches(i).bits.attribute.isConditional
+      val taken     = t1_writeTakenVec(i)
+      val mispred   = (t1_meta.tagePred(predIdx) =/= taken) || (t1_meta.scPred(predIdx) =/= taken)
+      val idx       = h2pIdxOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
+      val tag       = h2pTagOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
+      val hit       = h2pValid(idx) && (h2pTag(idx) === tag)
+      val hist      = h2pHist(idx)
+      val oldValSig = h2pValSig(idx)
+      val newValSig = t1_branches(i).bits.valSig
+      val pat       = hist ^ oldValSig
+      val oldCtr    = h2pCtr(idx)(pat)
+      val nextCtr   = Mux(
         taken,
         Mux(oldCtr === 31.S(6.W), 31.S(6.W), oldCtr + 1.S(6.W)),
         Mux(oldCtr === -32.S(6.W), -32.S(6.W), oldCtr - 1.S(6.W))
       )
       when(valid && hit) {
-        t1_h2pHitAny      := true.B
-        h2pCtr(idx)(hist) := nextCtr
-        h2pHist(idx)      := Cat(hist(H2pHistLen - 2, 0), taken)
+        t1_h2pHitAny     := true.B
+        h2pCtr(idx)(pat) := nextCtr
+        h2pHist(idx)     := Cat(hist(H2pHistLen - 2, 0), taken)
+        h2pValSig(idx)   := newValSig
       }.elsewhen(valid && mispred) {
         t1_h2pAllocAny := true.B
         h2pValid(idx)  := true.B
         h2pTag(idx)    := tag
         h2pHist(idx)   := Cat(0.U((H2pHistLen - 1).W), taken)
+        h2pValSig(idx) := newValSig
         for (p <- 0 until (1 << H2pHistLen)) {
           h2pCtr(idx)(p) := 0.S(6.W)
         }
+      }.elsewhen(condValid && hit) {
+        // Keep latest resolved operand value signature fresh without over-saturating h2pCtr
+        h2pValSig(idx) := newValSig
       }
     }
   }
