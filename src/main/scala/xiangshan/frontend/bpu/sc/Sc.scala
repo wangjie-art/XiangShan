@@ -282,8 +282,7 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   // S1: Read native 512-set Semantic-SC PPU provenance table using dedicated 9-bit setIdx (no extra t0_bankConflict)
   private val semPpuSetIdxWidth = log2Ceil(SemPpuTableInfo.NumSets)
   private val semPpuAddrFields  = generateAddrField(Option(semPpuSetIdxWidth))
-  private val s1_semBrOpHitMask  = Mux(SemEnable.B && io.fromSpe.enable, io.fromSpe.s1_brOpHitMask, 0.U(NumWays.W))
-  private val s1_semLoadDepMask = Mux(SemEnable.B && io.fromSpe.enable, io.fromSpe.s1_loadDepMask, 0.U(NumWays.W))
+  private val s1_semBrOpHitMask = Mux(SemEnable.B && io.fromSpe.enable, io.fromSpe.s1_brOpHitMask, 0.U(NumWays.W))
   private val s1_semPpuValid    = s1_semBrOpHitMask.orR
   private val s1_semPpuIdx = semPpuAddrFields.extract("setIdx", s1_startPc) ^
     computeFoldedHist(io.fromSpe.s1_ppuFeat, semPpuSetIdxWidth)(SemPpuTableInfo.HistoryLength)
@@ -308,21 +307,15 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val s2_semCrcuRawTaken = RegEnable(s1_semCrcuRawTaken, s1_fire)
 
   private val s2_semBankMask    = RegEnable(s1_bankMask, s1_fire)
-  private val s2_semBrOpHitMask  = RegEnable(s1_semBrOpHitMask, 0.U(NumWays.W), s1_fire)
-  private val s2_semLoadDepMask = RegEnable(s1_semLoadDepMask, 0.U(NumWays.W), s1_fire)
+  private val s2_semBrOpHitMask = RegEnable(s1_semBrOpHitMask, 0.U(NumWays.W), s1_fire)
   private val s2_semPpuIdx      = RegEnable(s1_semPpuIdx, s1_fire)
   private val s2_semPpuResp = DataHoldBypass(
     Mux1H(s2_semBankMask, semPpuPredSram.map(_.io.r.resp.data)),
     RegNext(s1_fire && s1_semPpuValid, init = false.B)
   )
-  // Phase 6a: Cost-Aware Load-Chain SPE PPU (1.5x weight when strong |ctr|>=8 on high-penalty Load-Dependent branches)
+  // Phase 4fix14a: Restore full un-gated 16-bit PPU weight (72% flip_sc in 12b) on 512-set table
   private val s2_semPpuPercsum = VecInit.tabulate(NumWays) { w =>
-    val ctr      = s2_semPpuResp(w).ctr.value
-    val basePpu  = getPercsum(ctr)
-    val strong   = (ctr >= 8.S) || (ctr <= (-9).S)
-    val boostPpu = basePpu +& (basePpu >> 1).asSInt
-    val effPpu   = Mux(s2_semLoadDepMask(w) && strong, boostPpu, basePpu.pad(CtrWidth + 2))
-    Mux(s2_semBrOpHitMask(w), effPpu, 0.S((CtrWidth + 2).W))
+    Mux(s2_semBrOpHitMask(w), getPercsum(s2_semPpuResp(w).ctr.value), 0.S((CtrWidth + 1).W))
   }
 
   private val s2_mergePercsum = Seq(
@@ -376,36 +369,32 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
    *  - Zero SRAM, zero backend wires, 3.0 GHz clean pure-FF lookup in S2
    *  - Allocates strictly on mispredicting conditional branches (H2P-only) to avoid aliasing
    */
-  // Phase 6a: 128-entry Pure-FF Cost-Aware Load-Protected H2P Local-History SC (~1.0 KiB FF, 0 SRAM, 3.0 GHz clean)
-  private val H2pEntries = 128
+  private val H2pEntries = 64
   private val H2pIdxBits = log2Ceil(H2pEntries)
   private val H2pTagBits = 12
   private val H2pHistLen = 3
   private def h2pIdxOf(startPc: UInt, cfiPos: UInt): UInt = {
     val p   = startPc(15, 2)
     val pos = cfiPos.pad(4)(3, 0)
-    (p(6, 0) ^ p(13, 7) ^ Cat(0.U(3.W), pos))(H2pIdxBits - 1, 0)
+    (p(5, 0) ^ p(11, 6) ^ Cat(0.U(2.W), pos))(H2pIdxBits - 1, 0)
   }
   private def h2pTagOf(startPc: UInt, cfiPos: UInt): UInt = {
     Cat(startPc(15, 8), cfiPos.pad(4)(3, 0))
   }
-  private val h2pValid  = RegInit(VecInit.fill(H2pEntries)(false.B))
-  private val h2pIsLoad = RegInit(VecInit.fill(H2pEntries)(false.B))
-  private val h2pUseful = RegInit(VecInit.fill(H2pEntries)(0.U(2.W)))
-  private val h2pTag    = RegInit(VecInit.fill(H2pEntries)(0.U(H2pTagBits.W)))
-  private val h2pHist   = RegInit(VecInit.fill(H2pEntries)(0.U(H2pHistLen.W)))
-  private val h2pCtr    = RegInit(VecInit.fill(H2pEntries)(VecInit.fill(1 << H2pHistLen)(0.S(6.W))))
+  private val h2pValid = RegInit(VecInit.fill(H2pEntries)(false.B))
+  private val h2pTag   = RegInit(VecInit.fill(H2pEntries)(0.U(H2pTagBits.W)))
+  private val h2pHist  = RegInit(VecInit.fill(H2pEntries)(0.U(H2pHistLen.W)))
+  private val h2pCtr   = RegInit(VecInit.fill(H2pEntries)(VecInit.fill(1 << H2pHistLen)(0.S(6.W))))
 
   private val s2_h2pHit = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val s2_h2pContrib = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val s2_h2pPercsum = WireInit(VecInit.fill(NumBtbResultEntries)(0.S(7.W)))
   for (i <- 0 until NumBtbResultEntries) {
-    val idx       = h2pIdxOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
-    val tag       = h2pTagOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
-    val hit       = SemEnable.B && s2_hitMask(i) && h2pValid(idx) && (h2pTag(idx) === tag)
-    val ctr       = h2pCtr(idx)(h2pHist(idx))
-    val isLoadDep = s2_semLoadDepMask(s2_wayIdx(i)) || h2pIsLoad(idx)
-    val strong    = Mux(isLoadDep, (ctr >= 5.S) || (ctr <= -5.S), (ctr >= 6.S) || (ctr <= -6.S))
+    val idx    = h2pIdxOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
+    val tag    = h2pTagOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
+    val hit    = SemEnable.B && s2_hitMask(i) && h2pValid(idx) && (h2pTag(idx) === tag)
+    val ctr    = h2pCtr(idx)(h2pHist(idx))
+    val strong = (ctr >= 6.S) || (ctr <= -6.S)
     s2_h2pHit(i)     := hit
     s2_h2pContrib(i) := hit && strong
     s2_h2pPercsum(i) := Mux(hit && strong, Cat(ctr, 0.U(1.W)).asSInt, 0.S(7.W))
@@ -486,7 +475,6 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   io.meta.semCrcuIdx     := RegEnable(s2_semCrcuIdx, s2_fire)
   io.meta.semPpuIdx      := RegEnable(s2_semPpuIdx, s2_fire)
   io.meta.semBrOpHitMask := RegEnable(s2_semBrOpHitMask, 0.U(NumWays.W), s2_fire)
-  io.meta.semLoadDepMask := RegEnable(s2_semLoadDepMask, 0.U(NumWays.W), s2_fire)
 
   io.meta.debug_scPathTakenVec.get    := VecInit(s2_pathPred.map(RegEnable(_, s2_fire))) // for performance counter
   io.meta.debug_scGlobalTakenVec.get  := VecInit(s2_globalPred.map(RegEnable(_, s2_fire)))
@@ -675,24 +663,21 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val t1_writeValidVec    = VecInit(t1_writeValidVecReg.map(_ && t1_fire))
   private val t1_writeValid       = t1_writeValidVec.reduce(_ || _)
 
-  // Phase 6a: Train 128-entry Cost-Aware Load-Protected H2P local-history corrector in T1
-  private val t1_h2pHitAny       = WireInit(false.B)
-  private val t1_h2pAllocAny     = WireInit(false.B)
-  private val t1_h2pLoadProtAny  = WireInit(false.B)
+  // Phase 4fix20a: Train pure-FF H2P-only local-history corrector in T1
+  private val t1_h2pHitAny   = WireInit(false.B)
+  private val t1_h2pAllocAny = WireInit(false.B)
   when(SemEnable.B && t1_fire) {
     for (i <- 0 until ResolveEntryBranchNumber) {
-      val predIdx  = t1_branchesScIdxVec(i)
-      val brWayIdx = t1_branchesWayIdxVec(i)
-      val brIsLoad = t1_meta.semLoadDepMask(brWayIdx)
-      val valid    = t1_writeValidVec(i)
-      val taken    = t1_writeTakenVec(i)
-      val mispred  = (t1_meta.tagePred(predIdx) =/= taken) || (t1_meta.scPred(predIdx) =/= taken)
-      val idx      = h2pIdxOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
-      val tag      = h2pTagOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
-      val hit      = h2pValid(idx) && (h2pTag(idx) === tag)
-      val hist     = h2pHist(idx)
-      val oldCtr   = h2pCtr(idx)(hist)
-      val nextCtr  = Mux(
+      val predIdx = t1_branchesScIdxVec(i)
+      val valid   = t1_writeValidVec(i)
+      val taken   = t1_writeTakenVec(i)
+      val mispred = (t1_meta.tagePred(predIdx) =/= taken) || (t1_meta.scPred(predIdx) =/= taken)
+      val idx     = h2pIdxOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
+      val tag     = h2pTagOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
+      val hit     = h2pValid(idx) && (h2pTag(idx) === tag)
+      val hist    = h2pHist(idx)
+      val oldCtr  = h2pCtr(idx)(hist)
+      val nextCtr = Mux(
         taken,
         Mux(oldCtr === 31.S(6.W), 31.S(6.W), oldCtr + 1.S(6.W)),
         Mux(oldCtr === -32.S(6.W), -32.S(6.W), oldCtr - 1.S(6.W))
@@ -701,30 +686,19 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
         t1_h2pHitAny      := true.B
         h2pCtr(idx)(hist) := nextCtr
         h2pHist(idx)      := Cat(hist(H2pHistLen - 2, 0), taken)
-        h2pIsLoad(idx)    := h2pIsLoad(idx) || brIsLoad
-        h2pUseful(idx)    := Mux(h2pUseful(idx) === 3.U, 3.U, h2pUseful(idx) + 1.U)
       }.elsewhen(valid && mispred) {
-        val protectedLoad = h2pValid(idx) && h2pIsLoad(idx) && !brIsLoad && (h2pUseful(idx) =/= 0.U)
-        when(protectedLoad) {
-          t1_h2pLoadProtAny := true.B
-          h2pUseful(idx)    := h2pUseful(idx) - 1.U
-        }.otherwise {
-          t1_h2pAllocAny := true.B
-          h2pValid(idx)  := true.B
-          h2pIsLoad(idx) := brIsLoad
-          h2pUseful(idx) := Mux(brIsLoad, 2.U, 0.U)
-          h2pTag(idx)    := tag
-          h2pHist(idx)   := Cat(0.U((H2pHistLen - 1).W), taken)
-          for (p <- 0 until (1 << H2pHistLen)) {
-            h2pCtr(idx)(p) := 0.S(6.W)
-          }
+        t1_h2pAllocAny := true.B
+        h2pValid(idx)  := true.B
+        h2pTag(idx)    := tag
+        h2pHist(idx)   := Cat(0.U((H2pHistLen - 1).W), taken)
+        for (p <- 0 until (1 << H2pHistLen)) {
+          h2pCtr(idx)(p) := 0.S(6.W)
         }
       }
     }
   }
   XSPerfAccumulate("sc_h2p_train_hit", t1_h2pHitAny)
   XSPerfAccumulate("sc_h2p_train_alloc", t1_h2pAllocAny)
-  XSPerfAccumulate("sc_h2p_load_protected", t1_h2pLoadProtAny)
 
   require(
     t1_branchesWayIdxVec(0).getWidth == log2Ceil(NumWays),

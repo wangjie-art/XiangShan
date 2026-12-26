@@ -82,7 +82,6 @@ class ScMeta(implicit p: Parameters) extends ScBundle with HasScParameters {
   val semCrcuIdx:     UInt = UInt(log2Ceil(SemCrcuTableInfo.NumSets).W)
   val semPpuIdx:      UInt = UInt(log2Ceil(SemPpuTableInfo.NumSets).W)
   val semBrOpHitMask: UInt = UInt(NumWays.W)
-  val semLoadDepMask: UInt = UInt(NumWays.W)
 
   // for debug
   val debug_scPathTakenVec:    Option[Vec[Bool]] = Some(Vec(NumBtbResultEntries, Bool()))

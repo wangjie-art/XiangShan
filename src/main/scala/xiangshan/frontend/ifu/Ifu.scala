@@ -126,7 +126,8 @@ class Ifu(implicit p: Parameters) extends IfuModule
     (frontendParameters.bpuParameters.semantageParameters.EnableTraceCache &&
       frontendParameters.bpuParameters.semantageParameters.EnableTcTrueBypass).B
   // Phase 3.6: Restore pc(6) ^ pc(5) bank hash (64B/32B stride balance; pc(4) hurt cross-bank dual-probe -37%)
-  private def tcBankOf(pc: UInt): Bool = pc(6) ^ pc(5)
+  // Phase 7a: Sequential 32B interleaving pc(5) eliminates 50% sequential bank conflicts vs pc(6)^pc(5)
+  private def tcBankOf(pc: UInt): Bool = pc(5)
   private val tcFastS0Fire0     = WireInit(false.B)
   private val tcFastS0Bank1Fire = WireInit(false.B)
   private val tcFastS0SamePcFire = WireInit(false.B)
@@ -710,15 +711,17 @@ class Ifu(implicit p: Parameters) extends IfuModule
     tcFastS15ValidBank1 && tcFastS15HitBank1
   private val tcFastS15Miss1 = tcFastS15Valid1 && !tcFastS15Flush1 && tcFastS15MatchesHead1 &&
     (!tcFastS15ValidBank1 || !tcFastS15HitBank1)
-  // 3.0 GHz Dual-Block Merge: both banks hit AND each block <= 16 uops (guarantees total <= 32, Bank B gated, 16:1 merge mux)
-  private val tcFastS15DualHit = tcFastS15Hit0 && tcFastS15Hit1 && (tcFastS15Cnt0 <= 16.U) && (tcFastS15Cnt1 <= 16.U)
+  // Phase 7a: Asymmetric 32-uop Dual-Block Merge (Bank 0 up to 31 uops + Bank 1 <= 16 uops, total <= 32, same 16:1 mux)
+  private val tcFastS15DualHit = tcFastS15Hit0 && tcFastS15Hit1 &&
+    (tcFastS15Cnt1 <= 16.U) && ((tcFastS15Cnt0 +& tcFastS15Cnt1) <= FetchBlockInstNum.U)
 
   tcFastS15Fire     := tcFastS15Hit0 && s2_ready
   tcFastS15DualFire := tcFastS15DualHit && s2_ready
   tcFastS15Hold     := tcFastS15Hit0 && !s2_ready
   tcFastS15UopCnt   := Mux(tcFastS15DualHit, tcFastS15Cnt0 + tcFastS15Cnt1, tcFastS15Cnt0)
-  // If req1 was speculatively probed alongside req0 but could not dual-merge, squash F1 so F0 re-aligns cleanly to req1 next cycle
-  private val tcFastS15PartialDrop = tcFastS15Fire && tcFastS15Valid1 && !tcFastS15DualFire
+  // Phase 7a: Zero-bubble in-place req1 -> req0 promotion when req1 already hit in F1.5 (only drop F1 on real req1 miss/flush)
+  private val tcFastS15Promote1    = tcFastS15Fire && tcFastS15Valid1 && !tcFastS15DualFire && tcFastS15Hit1
+  private val tcFastS15PartialDrop = tcFastS15Fire && tcFastS15Valid1 && !tcFastS15DualFire && !tcFastS15Hit1
 
   // Stage F1 (Tag Compare ONLY -> registers into F1.5; flushed cleanly by pure-FF F1.5 miss/flush/partial-drop)
   tcFastS1Flush := tcFastHardFlush || tcFastS15Miss0 || tcFastS15Flush0 || tcFastS15PartialDrop ||
@@ -745,7 +748,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
 
   private val tcFastS0MissBlocked = (tcFastInFlightCnt === 0.U) && tcMissValidReg && (tcPeek0.ftqIdx === tcMissFtqIdxReg)
   private val tcFastS0Blocked =
-    tcFastS0MissBlocked || tcFastS15Hold || tcFastS15Miss0 || tcFastS15Flush0 || tcFastS15PartialDrop || tcShouldYieldToTwoFetch
+    tcFastS0MissBlocked || tcFastS15Hold || tcFastS15Promote1 || tcFastS15Miss0 || tcFastS15Flush0 || tcFastS15PartialDrop || tcShouldYieldToTwoFetch
   tcFastS0Req0 := MuxLookup(tcFastInFlightCnt, tcPeek(0))(Seq(
     0.U -> tcPeek(0),
     1.U -> tcPeek(1),
@@ -786,10 +789,10 @@ class Ifu(implicit p: Parameters) extends IfuModule
     tcFastS1Valid0 := false.B
     tcFastS1Valid1 := false.B
     tcFastS1SamePc := false.B
-  }.elsewhen(tcFastS15Hold) {
-    tcFastS1Valid0 := tcFastS1Valid0
-    tcFastS1Valid1 := tcFastS1Valid1
-    tcFastS1SamePc := tcFastS1SamePc
+  }.elsewhen(tcFastS15Hold || tcFastS15Promote1) {
+    tcFastS1Valid0 := tcFastS1Valid0 && !tcFastS1Flush
+    tcFastS1Valid1 := tcFastS1Valid1 && !tcFastS1Flush1
+    tcFastS1SamePc := tcFastS1SamePc && !tcFastS1Flush1
   }.elsewhen(tcFastS0Fire0) {
     tcFastS1Valid0 := true.B
     tcFastS1Valid1 := tcFastS0Fire1
@@ -811,6 +814,12 @@ class Ifu(implicit p: Parameters) extends IfuModule
     tcFastS15Valid0 := true.B
     tcFastS15Valid1 := tcFastS15Valid1
     tcFastS15SamePc := tcFastS15SamePc
+  }.elsewhen(tcFastS15Promote1) {
+    tcFastS15Valid0 := true.B
+    tcFastS15Valid1 := false.B
+    tcFastS15SamePc := false.B
+    tcFastS15Req0   := tcFastS15Req1
+    tcFastS15Bank0  := Mux(tcFastS15SamePc, tcFastS15Bank0, !tcFastS15Bank0)
   }.elsewhen(tcFastS1Valid0 && !tcFastS1Flush) {
     tcFastS15Valid0 := true.B
     tcFastS15Valid1 := tcFastS1Valid1 && !tcFastS1Flush1
@@ -955,19 +964,22 @@ class Ifu(implicit p: Parameters) extends IfuModule
   XSPerfAccumulate("tc_fast_samepc_dual_probe", tcFastS0SamePcFire)
   XSPerfAccumulate("tc_fast_samepc_dual_consume", tcFastS15DualFire && tcFastS15SamePc)
   XSPerfAccumulate("tc_fast_yield_two_fetch", tcFastMode && tcShouldYieldToTwoFetch)
+  XSPerfAccumulate("tc_fast_promote1", tcFastS15Promote1)
+  XSPerfAccumulate("tc_fast_partial_drop", tcFastS15PartialDrop)
+  XSPerfAccumulate("tc_fast_asym_dual", tcFastS15DualFire && (tcFastS15Cnt0 > 16.U))
 
-  /* ** Wangjie Rev 4.0 + Phase 3.5 Dual-Bank + Same-PC 2x TC-1K Hot-Path Bypass, Self-Check & Cold TFB Commit ** */
+  /* ** Wangjie Rev 4.0 + Phase 3.5/7a Dual-Bank + Asymmetric 32-uop Merge + Zero-Bubble Promote1 TC-512 Engine ** */
   private val tcFastPipelineActive = tcFastS0Fire0 || tcFastS1Valid0 || tcFastS15Valid0
   traceCacheBanks.zipWithIndex.foreach { case (tc, b) =>
     val isS15Bank0 = tcFastS15Valid0 && (tcFastS15Bank0 === b.B)
     val isS15Bank1 = tcFastS15Valid1 && !tcFastS15SamePc && ((!tcFastS15Bank0) === b.B)
     tc.io.fastMode     := tcFastPipelineActive
     tc.io.fastS15Fire  := (isS15Bank0 && tcFastS15Fire) || (isS15Bank1 && tcFastS15DualFire)
-    tc.io.fastS15Hold  := tcFastS15Hold
+    tc.io.fastS15Hold  := tcFastS15Hold || tcFastS15Promote1
     tc.io.fastS15Flush := (isS15Bank0 && (tcFastS15Flush0 || tcFastS15Miss0)) ||
-      (isS15Bank1 && (tcFastS15Flush1 || tcFastS15Miss0 || (tcFastS15Fire && !tcFastS15DualFire)))
+      (isS15Bank1 && (tcFastS15Flush1 || tcFastS15Miss0 || tcFastS15PartialDrop))
     tc.io.s1_fire      := s1_fire
-    tc.io.s1_hold      := tcFastS15Hold
+    tc.io.s1_hold      := tcFastS15Hold || tcFastS15Promote1
     tc.io.s1_flush     := Mux(
       tcFastS1Valid0,
       Mux(tcFastS1Valid1 && !tcFastS1SamePc && ((!tcFastS1Bank0) === b.B), tcFastS1Flush1, tcFastS1Flush),

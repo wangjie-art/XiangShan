@@ -134,7 +134,6 @@ class SpeToScIO(implicit p: Parameters) extends BpuBundle with HasSemantageParam
   val s0_hasCrcuFlowCtx: Bool = Bool()
   val s1_ppuFeat:        UInt = UInt(16.W)
   val s1_brOpHitMask:    UInt = UInt(SpeGehlWays.W)
-  val s1_loadDepMask:    UInt = UInt(SpeGehlWays.W)
 }
 
 /**

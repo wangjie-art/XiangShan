@@ -610,7 +610,7 @@ class SemantageSpe(implicit p: Parameters)
   s1_bsscEntryW := bsscSram.io.r.resp.data(0)
   s1_bsscHitW   := s1_bsscEntryW.valid && (s1_bsscEntryW.tag === s1_brOpTag)
 
-  private def packSemanticFeat(op: SemantageBrOpEntry, hit: Bool, ghist4: UInt): (UInt, Bool, Bool) = {
+  private def packSemanticFeat(op: SemantageBrOpEntry, hit: Bool, ghist4: UInt): (UInt, Bool) = {
     val rs1      = Mux(hit, op.rs1, 0.U)
     val rs2      = Mux(hit, op.rs2, 0.U)
     val cmpZero  = Mux(hit, op.rs2IsZero || (rs2 === 0.U), false.B)
@@ -634,7 +634,7 @@ class SemantageSpe(implicit p: Parameters)
     val prodKind = Mux(op.hasIntra1, op.intraProd1(10, 9), Mux(load1, 3.U(2.W), Mux(slt1, 2.U(2.W), 0.U(2.W))))
     // Phase 4fix14a: Restore 12b's 72%-flip_sc 16-bit PPU feature (ghist4 + 8 semantic flags + rs1^rs2 + prodKind)
     val feat16   = Cat(ghist4, sltSrc, spRel, argSrc, retDep, loadDep, loadLoad, cmpZero, crossDep, rs1(1, 0) ^ rs2(1, 0), prodKind)
-    (feat16, crossDep, loadDep)
+    (feat16, crossDep)
   }
 
   private val s1_brOpHits = VecInit((0 until SpeGehlWays).map { w =>
@@ -647,18 +647,15 @@ class SemantageSpe(implicit p: Parameters)
     Mux(s1_brOpHits(w), s1_semPacked(w)._1, 0.U(16.W))
   })
   private val s1_crossDepAny   = VecInit(s1_semPacked.map(_._2)).asUInt.orR
-  private val s1_loadDepMask   = VecInit(s1_semPacked.map(_._3)).asUInt
   private val s1_mergedSemFeat = Mux(s1_brOpHits.asUInt.orR, PriorityMux(s1_brOpHits, s1_semFeats), 0.U(16.W))
   private val s2_brOpHitMask   = RegEnable(s1_brOpHits.asUInt, 0.U(SpeGehlWays.W), s1_fire)
   private val s2_crossDepAny   = RegEnable(s1_crossDepAny, false.B, s1_fire)
-  private val s2_loadDepMask   = RegEnable(s1_loadDepMask, 0.U(SpeGehlWays.W), s1_fire)
 
   io.toSc.enable            := io.enable
   io.toSc.s0_crcuFlowFeat   := s0_crcuFlowFeat
   io.toSc.s0_hasCrcuFlowCtx := s0_hasCrcuFlowCtx
   io.toSc.s1_ppuFeat        := s1_mergedSemFeat
   io.toSc.s1_brOpHitMask    := s1_brOpHits.asUInt
-  io.toSc.s1_loadDepMask    := s1_loadDepMask
 
   io.speOverrideVec := VecInit.fill(NumBtbResultEntries)(false.B)
   io.speTakenVec    := VecInit.fill(NumBtbResultEntries)(false.B)
@@ -672,7 +669,6 @@ class SemantageSpe(implicit p: Parameters)
   XSPerfAccumulate("semantage_spe_ret_a0_taint", io.fromIfu.fire && io.enable && ifuHasRet)
   XSPerfAccumulate("semantage_spe_brop_write", io.fromIfu.fire && io.enable && brOpWriteMask.asUInt.orR)
   XSPerfAccumulate("semantage_spe_brop_hit", s2_fire && s2_brOpHitMask.orR)
-  XSPerfAccumulate("semantage_spe_load_dep_hit", s2_fire && s2_loadDepMask.orR)
   XSPerfAccumulate("semantage_spe_bssc_write", bsscWriteValid && io.enable)
   XSPerfAccumulate("semantage_spe_bssc_hit", s2_fire && s2_bsscHit)
   XSPerfAccumulate("semantage_spe_crossblk_dep", s2_fire && s2_crossDepAny)
