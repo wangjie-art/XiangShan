@@ -23,9 +23,10 @@ import xiangshan.frontend.bpu.TageTableInfo
 case class MicroTageParameters(
     // TODO: The length of the Tag and its alias status will need to be adjusted later. The same applies to the number of items.
     TableInfos: Seq[MicroTageInfo] = Seq(
-      // Phase 8c: Restore baseline 2-table uTAGE to eliminate S1 Abtb cold-table dilution (soplex S1 Abtb 0.192)
       new MicroTageInfo(512, 5, 5, 8),
-      new MicroTageInfo(512, 9, 8, 8)
+      new MicroTageInfo(512, 9, 8, 8),
+      new MicroTageInfo(512, 12, 8, 8),
+      new MicroTageInfo(512, 16, 8, 8)
     ),
     TakenCtrWidth:       Int = 3,
     LowTickWidth:        Int = 7,
