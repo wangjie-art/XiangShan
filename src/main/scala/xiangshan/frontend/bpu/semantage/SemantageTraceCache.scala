@@ -62,6 +62,7 @@ class SemantageTraceCache(implicit p: Parameters)
 
     // S0 Lookup Request (from IFU S0 single-block aligned fetch)
     val s0_reqValid:  Bool = Input(Bool())
+    val s0_isFast:    Bool = Input(Bool()) // Phase 9b: per-stage fast/cold tag enabling safe Cold-S1 / TC-F0 overlap
     val s0_stall:     Bool = Input(Bool())
     val s0_flush:     Bool = Input(Bool())
     val s0_squash:    Bool = Input(Bool()) // Phase 2: squash speculative S0->S1 latch without SRAM-to-SRAM loop
@@ -283,6 +284,7 @@ class SemantageTraceCache(implicit p: Parameters)
     (io.s0_macroHash === wMacroHashW)
 
   private val s1_validQ     = RegInit(false.B)
+  private val s1_isFastQ    = RegInit(false.B)
   private val s1_dupFilledQ = RegInit(false.B)
   private val s1_setQ       = RegEnable(s0_set, s0_doRead)
   private val s1_startPcQ   = RegEnable(io.s0_startPc, s0_doRead)
@@ -305,6 +307,7 @@ class SemantageTraceCache(implicit p: Parameters)
 
   when(io.coherencyFlush || io.s1_flush) {
     s1_validQ     := false.B
+    s1_isFastQ    := false.B
     s1_dupFilledQ := false.B
   }.elsewhen(io.s1_hold) {
     // Hold S1 entry cleanly while IBuffer is back-pressured (tagSram has holdRead = true)
@@ -313,9 +316,11 @@ class SemantageTraceCache(implicit p: Parameters)
     }
   }.elsewhen(s0_doRead) {
     s1_validQ     := !io.s0_squash
+    s1_isFastQ    := io.s0_isFast && !io.s0_squash
     s1_dupFilledQ := s0_sameAsFill
-  }.elsewhen(io.s1_fire || io.fastMode) {
+  }.elsewhen(Mux(s1_isFastQ, true.B, io.s1_fire)) {
     s1_validQ     := false.B
+    s1_isFastQ    := false.B
     s1_dupFilledQ := false.B
   }.elsewhen(s1_sameAsFill) {
     s1_dupFilledQ := true.B
@@ -357,12 +362,12 @@ class SemantageTraceCache(implicit p: Parameters)
   private val s15_hitWayQ   = RegInit(0.U(TcWayBits.W))
   private val s15_startPcQ  = RegInit(0.U.asTypeOf(Pc()))
 
-  when(io.coherencyFlush || io.fastS15Flush || !io.fastMode) {
+  when(io.coherencyFlush || io.fastS15Flush) {
     s15_validQ := false.B
     s15_hitQ   := false.B
   }.elsewhen(io.fastS15Hold) {
     // Hold registered S1.5 hit cleanly while IBuffer is back-pressured
-  }.elsewhen(s1_validQ && !io.s1_flush) {
+  }.elsewhen(s1_validQ && s1_isFastQ && !io.s1_flush) {
     s15_validQ    := true.B
     s15_hitQ      := s1_anyHit
     s15_lineAddrQ := s1_lineAddr
@@ -376,11 +381,12 @@ class SemantageTraceCache(implicit p: Parameters)
     s15_hitQ   := false.B
   }
 
-  private val coldDataReadEn = !io.fastMode && s1_anyHit && io.s1_fire && !io.s1_flush && !io.coherencyFlush
-  private val fastDataReadEn = io.fastMode && s15_validQ && s15_hitQ && io.fastS15Fire && !io.fastS15Flush && !io.coherencyFlush
+  private val coldDataReadEn = s1_validQ && !s1_isFastQ && s1_anyHit && io.s1_fire && !io.s1_flush && !io.coherencyFlush
+  private val fastDataReadEn = s15_validQ && s15_hitQ && io.fastS15Fire && !io.fastS15Flush && !io.coherencyFlush
   private val dataReadEn     = coldDataReadEn || fastDataReadEn
-  private val dataReadBankB  = Mux(io.fastMode, fastDataReadEn && s15_needBankB, coldDataReadEn && s1_needBankB)
-  private val dataReadAddr   = Mux(io.fastMode, s15_lineAddrQ, s1_lineAddr)
+  private val dataReadBankB  = Mux(fastDataReadEn, s15_needBankB, coldDataReadEn && s1_needBankB)
+  private val dataReadAddr   = Mux(fastDataReadEn, s15_lineAddrQ, s1_lineAddr)
+  XSError(coldDataReadEn && fastDataReadEn, "SemantageTraceCache: simultaneous cold S1 and fast S1.5 data read!")
 
   dataBankA.io.r.apply(dataReadEn, dataReadAddr)
   dataBankB.io.r.apply(dataReadBankB, dataReadAddr)
@@ -418,7 +424,7 @@ class SemantageTraceCache(implicit p: Parameters)
     s2_fromColdQ  := false.B
     s2_hitQ       := false.B
     s2_dupFilledQ := false.B
-  }.elsewhen(io.fastMode && io.fastS15Fire && !io.fastS15Flush && !io.coherencyFlush) {
+  }.elsewhen(s15_validQ && io.fastS15Fire && !io.fastS15Flush && !io.coherencyFlush) {
     s2_validQ     := s15_validQ
     s2_fromColdQ  := false.B
     s2_hitQ       := s15_hitQ
@@ -426,7 +432,7 @@ class SemantageTraceCache(implicit p: Parameters)
     s2_bankBEnQ   := s15_needBankB
     s2_uopCntM1Q  := s15_uopCntM1Q
     s2_startPcQ   := s15_startPcQ
-  }.elsewhen(!io.fastMode && io.s1_fire && !io.s1_flush && !io.coherencyFlush) {
+  }.elsewhen(s1_validQ && !s1_isFastQ && io.s1_fire && !io.s1_flush && !io.coherencyFlush) {
     s2_validQ     := s1_validQ
     s2_fromColdQ  := s1_validQ
     s2_hitQ       := s1_anyHit
@@ -621,9 +627,9 @@ class SemantageTraceCache(implicit p: Parameters)
     macroPendValid     := false.B
     macroCheckS1Valid  := false.B
   }.otherwise {
-    when(!io.fastMode && s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush) {
+    when(s1_validQ && !s1_isFastQ && s1_anyHit && io.s1_fire && !io.s1_flush) {
       plruFF(s1_setQ) := plruUpdate(plruFF(s1_setQ), s1_hitWay)
-    }.elsewhen(io.fastMode && s15_validQ && s15_hitQ && io.fastS15Fire && !io.fastS15Flush) {
+    }.elsewhen(s15_validQ && s15_hitQ && io.fastS15Fire && !io.fastS15Flush) {
       plruFF(s15_setQ) := plruUpdate(plruFF(s15_setQ), s15_hitWayQ)
     }
     when(fillDoWrite) {
