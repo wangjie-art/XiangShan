@@ -313,9 +313,12 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     Mux1H(s2_semBankMask, semPpuPredSram.map(_.io.r.resp.data)),
     RegNext(s1_fire && s1_semPpuValid, init = false.B)
   )
-  // Phase 4fix14a: Restore full un-gated 16-bit PPU weight (72% flip_sc in 12b) on 512-set table
+  // Phase 8a: Confidence-gate PPU (|ctr| >= 6, i.e., ctr >= 6 || ctr <= -7) to cut weak-counter noise; keep raw sign for telemetry
+  private val s2_semPpuRawTaken = VecInit(s2_semPpuResp.map(_.ctr.value >= 0.S))
   private val s2_semPpuPercsum = VecInit.tabulate(NumWays) { w =>
-    Mux(s2_semBrOpHitMask(w), getPercsum(s2_semPpuResp(w).ctr.value), 0.S((CtrWidth + 1).W))
+    val ctr    = s2_semPpuResp(w).ctr.value
+    val strong = (ctr >= 6.S) || (ctr <= (-7).S)
+    Mux(s2_semBrOpHitMask(w) && strong, getPercsum(ctr), 0.S((CtrWidth + 1).W))
   }
 
   private val s2_mergePercsum = Seq(
@@ -353,7 +356,7 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val s2_imliPred    = s2_wayIdx.map(wayIdx => s2_imliPercsum(wayIdx) >= 0.S)       // for performance counter
   private val s2_biasPred    = s2_biasWayIdx.map(biasIdx => s2_biasPercsum(biasIdx) >= 0.S) // for performance counter
   private val s2_semCrcuPred = s2_wayIdx.map(wayIdx => s2_semCrcuRawTaken(wayIdx))          // true raw CRCU sign for telemetry
-  private val s2_semPpuPred  = s2_wayIdx.map(wayIdx => s2_semPpuPercsum(wayIdx) >= 0.S)     // for performance counter
+  private val s2_semPpuPred  = s2_wayIdx.map(wayIdx => s2_semPpuRawTaken(wayIdx))           // true raw PPU sign for telemetry
 
   private val s2_totalPercsumAll = VecInit(s2_biasPercsum.zipWithIndex.map {
     case (biasPercsum, wayIdx) =>
@@ -369,8 +372,10 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
    *  - Zero SRAM, zero backend wires, 3.0 GHz clean pure-FF lookup in S2
    *  - Allocates strictly on mispredicting conditional branches (H2P-only) to avoid aliasing
    */
-  private val H2pEntries = 64
-  private val H2pIdxBits = log2Ceil(H2pEntries)
+  // Phase 8a: 2-Way Set-Associative Pure-FF H2P Local-History SC (64 sets x 2 ways = 128 entries, PLRU, ~1.0 KiB FF)
+  private val H2pSets    = 64
+  private val H2pWays    = 2
+  private val H2pIdxBits = log2Ceil(H2pSets)
   private val H2pTagBits = 12
   private val H2pHistLen = 3
   private def h2pIdxOf(startPc: UInt, cfiPos: UInt): UInt = {
@@ -381,10 +386,11 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private def h2pTagOf(startPc: UInt, cfiPos: UInt): UInt = {
     Cat(startPc(15, 8), cfiPos.pad(4)(3, 0))
   }
-  private val h2pValid = RegInit(VecInit.fill(H2pEntries)(false.B))
-  private val h2pTag   = RegInit(VecInit.fill(H2pEntries)(0.U(H2pTagBits.W)))
-  private val h2pHist  = RegInit(VecInit.fill(H2pEntries)(0.U(H2pHistLen.W)))
-  private val h2pCtr   = RegInit(VecInit.fill(H2pEntries)(VecInit.fill(1 << H2pHistLen)(0.S(6.W))))
+  private val h2pValid = RegInit(VecInit.fill(H2pSets)(VecInit.fill(H2pWays)(false.B)))
+  private val h2pTag   = RegInit(VecInit.fill(H2pSets)(VecInit.fill(H2pWays)(0.U(H2pTagBits.W))))
+  private val h2pHist  = RegInit(VecInit.fill(H2pSets)(VecInit.fill(H2pWays)(0.U(H2pHistLen.W))))
+  private val h2pCtr   = RegInit(VecInit.fill(H2pSets)(VecInit.fill(H2pWays)(VecInit.fill(1 << H2pHistLen)(0.S(6.W)))))
+  private val h2pPlru  = RegInit(VecInit.fill(H2pSets)(false.B))
 
   private val s2_h2pHit = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
   private val s2_h2pContrib = WireInit(VecInit.fill(NumBtbResultEntries)(false.B))
@@ -392,8 +398,12 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   for (i <- 0 until NumBtbResultEntries) {
     val idx    = h2pIdxOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
     val tag    = h2pTagOf(s2_startPc.toUInt, s2_mbtbResult(i).bits.cfiPosition)
-    val hit    = SemEnable.B && s2_hitMask(i) && h2pValid(idx) && (h2pTag(idx) === tag)
-    val ctr    = h2pCtr(idx)(h2pHist(idx))
+    val hitW0  = h2pValid(idx)(0) && (h2pTag(idx)(0) === tag)
+    val hitW1  = h2pValid(idx)(1) && (h2pTag(idx)(1) === tag)
+    val hit    = SemEnable.B && s2_hitMask(i) && (hitW0 || hitW1)
+    val ctrW0  = h2pCtr(idx)(0)(h2pHist(idx)(0))
+    val ctrW1  = h2pCtr(idx)(1)(h2pHist(idx)(1))
+    val ctr    = Mux(hitW1 && !hitW0, ctrW1, ctrW0)
     val strong = (ctr >= 6.S) || (ctr <= -6.S)
     s2_h2pHit(i)     := hit
     s2_h2pContrib(i) := hit && strong
@@ -663,7 +673,7 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
   private val t1_writeValidVec    = VecInit(t1_writeValidVecReg.map(_ && t1_fire))
   private val t1_writeValid       = t1_writeValidVec.reduce(_ || _)
 
-  // Phase 4fix20a: Train pure-FF H2P-only local-history corrector in T1
+  // Phase 8a: Train 2-way set-associative PLRU H2P local-history corrector in T1
   private val t1_h2pHitAny   = WireInit(false.B)
   private val t1_h2pAllocAny = WireInit(false.B)
   when(SemEnable.B && t1_fire) {
@@ -674,25 +684,31 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
       val mispred = (t1_meta.tagePred(predIdx) =/= taken) || (t1_meta.scPred(predIdx) =/= taken)
       val idx     = h2pIdxOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
       val tag     = h2pTagOf(t1_startPc.toUInt, t1_branches(i).bits.cfiPosition)
-      val hit     = h2pValid(idx) && (h2pTag(idx) === tag)
-      val hist    = h2pHist(idx)
-      val oldCtr  = h2pCtr(idx)(hist)
+      val hitW0   = h2pValid(idx)(0) && (h2pTag(idx)(0) === tag)
+      val hitW1   = h2pValid(idx)(1) && (h2pTag(idx)(1) === tag)
+      val hit     = hitW0 || hitW1
+      val hitWay  = Mux(hitW1 && !hitW0, 1.U(1.W), 0.U(1.W))
+      val replWay = Mux(!h2pValid(idx)(0), 0.U(1.W), Mux(!h2pValid(idx)(1), 1.U(1.W), h2pPlru(idx).asUInt))
+      val hist    = h2pHist(idx)(hitWay)
+      val oldCtr  = h2pCtr(idx)(hitWay)(hist)
       val nextCtr = Mux(
         taken,
         Mux(oldCtr === 31.S(6.W), 31.S(6.W), oldCtr + 1.S(6.W)),
         Mux(oldCtr === -32.S(6.W), -32.S(6.W), oldCtr - 1.S(6.W))
       )
       when(valid && hit) {
-        t1_h2pHitAny      := true.B
-        h2pCtr(idx)(hist) := nextCtr
-        h2pHist(idx)      := Cat(hist(H2pHistLen - 2, 0), taken)
+        t1_h2pHitAny              := true.B
+        h2pCtr(idx)(hitWay)(hist) := nextCtr
+        h2pHist(idx)(hitWay)      := Cat(hist(H2pHistLen - 2, 0), taken)
+        h2pPlru(idx)              := !hitWay(0)
       }.elsewhen(valid && mispred) {
-        t1_h2pAllocAny := true.B
-        h2pValid(idx)  := true.B
-        h2pTag(idx)    := tag
-        h2pHist(idx)   := Cat(0.U((H2pHistLen - 1).W), taken)
+        t1_h2pAllocAny        := true.B
+        h2pValid(idx)(replWay) := true.B
+        h2pTag(idx)(replWay)   := tag
+        h2pHist(idx)(replWay)  := Cat(0.U((H2pHistLen - 1).W), taken)
+        h2pPlru(idx)           := !replWay(0)
         for (p <- 0 until (1 << H2pHistLen)) {
-          h2pCtr(idx)(p) := 0.S(6.W)
+          h2pCtr(idx)(replWay)(p) := 0.S(6.W)
         }
       }
     }
@@ -718,8 +734,11 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     VecInit(Seq.fill(ResolveEntryBranchNumber)(VecInit(Seq.fill(NumWays)(false.B))))
   t1_writeValidVec.zip(t1_writeTakenVec).zip(t1_branchesWayIdxVec).zip(t1_branchesScIdxVec).zipWithIndex.foreach {
     case ((((valid, taken), writeIdx), oldIdx), i) =>
-      val scWrong = taken =/= t1_meta.scPred(oldIdx)
-      val needUpdate = valid && t1_meta.tagePredValid(oldIdx) &&
+      // Phase 8a (Seznec TAGE-SC-L invariant): only adapt scThreshold when SC disagrees with TAGE!
+      // Prevents easy SC==TAGE branches from collapsing scThreshold to MinThreshold and causing S3Sc over-flipping.
+      val scWrong    = taken =/= t1_meta.scPred(oldIdx)
+      val scDisagree = t1_meta.scPred(oldIdx) =/= t1_meta.tagePred(oldIdx)
+      val needUpdate = valid && t1_meta.tagePredValid(oldIdx) && scDisagree &&
         (scWrong || !t1_meta.sumAboveThres(oldIdx))
       thresholdWayMask(i)(writeIdx) := needUpdate
       thresholdDirMask(i)(writeIdx) := scWrong
