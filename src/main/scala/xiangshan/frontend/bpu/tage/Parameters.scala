@@ -24,20 +24,16 @@ case class TageParameters(
     TableInfos: Seq[TageTableInfo] = Seq(
       // TageTableInfo(Size, NumWays, HistoryLength)
       // Size = NumSets * NumWays * NumBanks
-      // Phase 4fix14b: SEMANTAGE Bank-Dense 12-table TAGE (45,056 entries, +37.5% capacity, history 4..950, ratio ~1.63)
-      // Aligns with SEMANTAGE +33.3% bank density; keeps 512/256-set 4-bank SRAM depth for 3.0 GHz STA (NumTables=12 <= 15)
+      // Phase 8c: Restore baseline 8-table TAGE (32,768 entries, history 4..397) per Capacity-Aware History Span Law
+      // Eliminates 12-table 50k SimPoint warmup dilution & long-history overfitting (TAGE 0.3178% -> ~0.2887%, soplex 0.410)
       new TageTableInfo(4096, 2, 4),
-      new TageTableInfo(4096, 2, 7),
-      new TageTableInfo(4096, 2, 12),
-      new TageTableInfo(4096, 2, 20),
-      new TageTableInfo(4096, 2, 33),
-      new TageTableInfo(4096, 2, 55),
-      new TageTableInfo(4096, 2, 92),
-      new TageTableInfo(4096, 2, 153),
-      new TageTableInfo(4096, 2, 255),
-      new TageTableInfo(4096, 2, 425),
-      new TageTableInfo(2048, 2, 680),
-      new TageTableInfo(2048, 2, 950)
+      new TageTableInfo(4096, 2, 9),
+      new TageTableInfo(4096, 2, 17),
+      new TageTableInfo(4096, 2, 29),
+      new TageTableInfo(4096, 2, 56),
+      new TageTableInfo(4096, 2, 109),
+      new TageTableInfo(4096, 2, 211),
+      new TageTableInfo(4096, 2, 397)
     ),
     NumBanks:              Int = 4, // to alleviate read-write conflicts in single-port SRAM
     TagWidth:              Int = 13,

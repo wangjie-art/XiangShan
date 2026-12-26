@@ -35,8 +35,8 @@ case class ScParameters(
     ),
     ImliTableInfo:       ScTableInfo = new ScTableInfo(128, 8),
     BiasTableInfo:       ScTableInfo = new ScTableInfo(128, 0),
-    SemCrcuTableInfo:    ScTableInfo = new ScTableInfo(256, 16), // Phase 4fix14a: 256-set x 16b CRCU (confidence-gated |ctr|>=8)
-    SemPpuTableInfo:     ScTableInfo = new ScTableInfo(256, 16), // Phase 8b: 256-set sweet spot (2x faster 50k warmup, matches 16a)
+    SemCrcuTableInfo:    ScTableInfo = new ScTableInfo(128, 16), // Phase 8c: 128-set CRCU (matches base SC 128-set warmup speed)
+    SemPpuTableInfo:     ScTableInfo = new ScTableInfo(128, 16), // Phase 8c: 128-set PPU (matches base SC 128-set warmup speed)
     NumWays:             Int = 8,
     BiasUseTageBitWidth: Int = 2,    // use tage_taken as index bits
     PathEnable:          Boolean = true,

@@ -271,12 +271,12 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
 
   private val s1_imliPercsum = VecInit(s1_imliResp.map(entry => getPercsum(entry.ctr.value)))
   private val s1_biasPercsum = VecInit(s1_biasResp.map(entry => getPercsum(entry.ctr.value)))
-  // Phase 4fix14a: Keep CRCU confidence-gate (|ctr| >= 8) to eliminate noise, track raw sign separately for true telemetry
+  // Phase 8c: Precision tie-breaker CRCU (1x ctr weight, |ctr|>=12) so cold/noisy SPE never bulldozes 8 base SC tables
   private val s1_semCrcuRawTaken = VecInit(semCrcuTable.io.predictReadResp.map(_.ctr.value >= 0.S))
   private val s1_semCrcuPercsum = VecInit(semCrcuTable.io.predictReadResp.map { entry =>
     val ctr    = entry.ctr.value
-    val strong = (ctr >= 8.S) || (ctr <= (-9).S)
-    Mux(s1_semCrcuValid && strong, getPercsum(ctr), 0.S((CtrWidth + 1).W))
+    val strong = (ctr >= 12.S) || (ctr <= (-13).S)
+    Mux(s1_semCrcuValid && strong, ctr.pad(CtrWidth + 1), 0.S((CtrWidth + 1).W))
   })
 
   // S1: Read native 512-set Semantic-SC PPU provenance table using dedicated 9-bit setIdx (no extra t0_bankConflict)
@@ -313,12 +313,12 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     Mux1H(s2_semBankMask, semPpuPredSram.map(_.io.r.resp.data)),
     RegNext(s1_fire && s1_semPpuValid, init = false.B)
   )
-  // Phase 8a: Confidence-gate PPU (|ctr| >= 6, i.e., ctr >= 6 || ctr <= -7) to cut weak-counter noise; keep raw sign for telemetry
+  // Phase 8c: Precision tie-breaker PPU (1x ctr weight, |ctr|>=12) so cold/noisy SPE never bulldozes 8 base SC tables
   private val s2_semPpuRawTaken = VecInit(s2_semPpuResp.map(_.ctr.value >= 0.S))
   private val s2_semPpuPercsum = VecInit.tabulate(NumWays) { w =>
     val ctr    = s2_semPpuResp(w).ctr.value
-    val strong = (ctr >= 6.S) || (ctr <= (-7).S)
-    Mux(s2_semBrOpHitMask(w) && strong, getPercsum(ctr), 0.S((CtrWidth + 1).W))
+    val strong = (ctr >= 12.S) || (ctr <= (-13).S)
+    Mux(s2_semBrOpHitMask(w) && strong, ctr.pad(CtrWidth + 1), 0.S((CtrWidth + 1).W))
   }
 
   private val s2_mergePercsum = Seq(
