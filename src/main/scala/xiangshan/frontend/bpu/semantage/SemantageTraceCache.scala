@@ -50,10 +50,10 @@ class SemantageTraceCache(implicit p: Parameters)
   // Phase 2/4: Compact Pre-Decoded Metadata Bank (isRvcMask + predTakenMask + endOffsets + brAttrs)
   // Enables true front-of-ICache TC Fast Path directly into IBuffer & SPE without InstrBoundary/PreDecode/RvcExpander.
   private class TcMetaBankEntry extends Bundle {
-    val isRvcMask:     UInt                 = UInt(TcMaxUops.W)
-    val predTakenMask: UInt                 = UInt(TcMaxUops.W)
-    val endOffsets:    Vec[UInt]            = Vec(TcMaxUops, UInt(CfiPositionWidth.W))
-    val brAttrs:       Vec[BranchAttribute] = Vec(TcMaxUops, new BranchAttribute)
+    val isRvcMask:     UInt                 = UInt(TcBankUops.W)
+    val predTakenMask: UInt                 = UInt(TcBankUops.W)
+    val endOffsets:    Vec[UInt]            = Vec(TcBankUops, UInt(CfiPositionWidth.W))
+    val brAttrs:       Vec[BranchAttribute] = Vec(TcBankUops, new BranchAttribute)
   }
 
   class SemantageTraceCacheIO extends Bundle {
@@ -62,7 +62,6 @@ class SemantageTraceCache(implicit p: Parameters)
 
     // S0 Lookup Request (from IFU S0 single-block aligned fetch)
     val s0_reqValid:  Bool = Input(Bool())
-    val s0_isFast:    Bool = Input(Bool()) // Phase 9b: per-stage fast/cold tag enabling safe Cold-S1 / TC-F0 overlap
     val s0_stall:     Bool = Input(Bool())
     val s0_flush:     Bool = Input(Bool())
     val s0_squash:    Bool = Input(Bool()) // Phase 2: squash speculative S0->S1 latch without SRAM-to-SRAM loop
@@ -198,18 +197,7 @@ class SemantageTraceCache(implicit p: Parameters)
     suffix = Option("semantage_tc512_bank_a")
   ))
 
-  private val dataBankB = Module(new SRAMTemplate(
-    new TcDataBankEntry,
-    set = TcSets * TcWays,
-    way = 1,
-    singlePort = false,
-    shouldReset = false,
-    holdRead = true,
-    bypassWrite = true,
-    hasMbist = hasMbist,
-    hasSramCtl = hasSramCtl,
-    suffix = Option("semantage_tc512_bank_b")
-  ))
+  // Rev 6.0-M1: dataBankB removed (compact 16-uop TC saves 64 KiB data SRAM + ~32 KiB meta SRAM across 2 banks)
 
   // 512 x 66b (4.125 KiB) SPE Semantic Summary Sideband 1R1W SRAM
   private val speSideband = Module(new SRAMTemplate(
@@ -284,7 +272,6 @@ class SemantageTraceCache(implicit p: Parameters)
     (io.s0_macroHash === wMacroHashW)
 
   private val s1_validQ     = RegInit(false.B)
-  private val s1_isFastQ    = RegInit(false.B)
   private val s1_dupFilledQ = RegInit(false.B)
   private val s1_setQ       = RegEnable(s0_set, s0_doRead)
   private val s1_startPcQ   = RegEnable(io.s0_startPc, s0_doRead)
@@ -307,7 +294,6 @@ class SemantageTraceCache(implicit p: Parameters)
 
   when(io.coherencyFlush || io.s1_flush) {
     s1_validQ     := false.B
-    s1_isFastQ    := false.B
     s1_dupFilledQ := false.B
   }.elsewhen(io.s1_hold) {
     // Hold S1 entry cleanly while IBuffer is back-pressured (tagSram has holdRead = true)
@@ -316,11 +302,9 @@ class SemantageTraceCache(implicit p: Parameters)
     }
   }.elsewhen(s0_doRead) {
     s1_validQ     := !io.s0_squash
-    s1_isFastQ    := io.s0_isFast && !io.s0_squash
     s1_dupFilledQ := s0_sameAsFill
-  }.elsewhen(Mux(s1_isFastQ, true.B, io.s1_fire)) {
+  }.elsewhen(io.s1_fire || io.fastMode) {
     s1_validQ     := false.B
-    s1_isFastQ    := false.B
     s1_dupFilledQ := false.B
   }.elsewhen(s1_sameAsFill) {
     s1_dupFilledQ := true.B
@@ -349,7 +333,7 @@ class SemantageTraceCache(implicit p: Parameters)
   private val s1_hitWay    = OHToUInt(s1_hitWayOH)
   private val s1_hitEntry  = Mux1H(s1_hitWayOH, s1_tags)
   private val s1_uopCntM1  = s1_hitEntry.uopCntM1
-  private val s1_needBankB = s1_anyHit && s1_uopCntM1(4) // Power-gate Bank B when uopCnt <= 16!
+  // Rev 6.0-M1: compact 16-uop TC never uses Bank B (all cached traces have <= 16 uops)
   private val s1_lineAddr  = Cat(s1_setQ, s1_hitWay)
 
   // Phase 2.5 (3.0 GHz STA): Stage 1.5 registers latch S1 Tag Compare result cleanly before Data/Meta/SPE SRAM read
@@ -357,22 +341,20 @@ class SemantageTraceCache(implicit p: Parameters)
   private val s15_hitQ      = RegInit(false.B)
   private val s15_lineAddrQ = RegInit(0.U(TcLineBits.W))
   private val s15_uopCntM1Q = RegInit(0.U(5.W))
-  private val s15_needBankB = RegInit(false.B)
   private val s15_setQ      = RegInit(0.U(TcSetBits.W))
   private val s15_hitWayQ   = RegInit(0.U(TcWayBits.W))
   private val s15_startPcQ  = RegInit(0.U.asTypeOf(Pc()))
 
-  when(io.coherencyFlush || io.fastS15Flush) {
+  when(io.coherencyFlush || io.fastS15Flush || !io.fastMode) {
     s15_validQ := false.B
     s15_hitQ   := false.B
   }.elsewhen(io.fastS15Hold) {
     // Hold registered S1.5 hit cleanly while IBuffer is back-pressured
-  }.elsewhen(s1_validQ && s1_isFastQ && !io.s1_flush) {
+  }.elsewhen(s1_validQ && !io.s1_flush) {
     s15_validQ    := true.B
     s15_hitQ      := s1_anyHit
     s15_lineAddrQ := s1_lineAddr
     s15_uopCntM1Q := s1_uopCntM1
-    s15_needBankB := s1_needBankB
     s15_setQ      := s1_setQ
     s15_hitWayQ   := s1_hitWay
     s15_startPcQ  := s1_startPcQ
@@ -381,15 +363,12 @@ class SemantageTraceCache(implicit p: Parameters)
     s15_hitQ   := false.B
   }
 
-  private val coldDataReadEn = s1_validQ && !s1_isFastQ && s1_anyHit && io.s1_fire && !io.s1_flush && !io.coherencyFlush
-  private val fastDataReadEn = s15_validQ && s15_hitQ && io.fastS15Fire && !io.fastS15Flush && !io.coherencyFlush
+  private val coldDataReadEn = !io.fastMode && s1_anyHit && io.s1_fire && !io.s1_flush && !io.coherencyFlush
+  private val fastDataReadEn = io.fastMode && s15_validQ && s15_hitQ && io.fastS15Fire && !io.fastS15Flush && !io.coherencyFlush
   private val dataReadEn     = coldDataReadEn || fastDataReadEn
-  private val dataReadBankB  = Mux(fastDataReadEn, s15_needBankB, coldDataReadEn && s1_needBankB)
-  private val dataReadAddr   = Mux(fastDataReadEn, s15_lineAddrQ, s1_lineAddr)
-  XSError(coldDataReadEn && fastDataReadEn, "SemantageTraceCache: simultaneous cold S1 and fast S1.5 data read!")
+  private val dataReadAddr   = Mux(io.fastMode, s15_lineAddrQ, s1_lineAddr)
 
   dataBankA.io.r.apply(dataReadEn, dataReadAddr)
-  dataBankB.io.r.apply(dataReadBankB, dataReadAddr)
   speSideband.io.r.apply(dataReadEn, dataReadAddr)
   metaBank.io.r.apply(dataReadEn, dataReadAddr)
 
@@ -409,7 +388,6 @@ class SemantageTraceCache(implicit p: Parameters)
   private val s2_fromColdQ  = RegInit(false.B)
   private val s2_hitQ       = RegInit(false.B)
   private val s2_dupFilledQ = RegInit(false.B)
-  private val s2_bankBEnQ   = RegInit(false.B)
   private val s2_uopCntM1Q  = RegInit(0.U(5.W))
   private val s2_startPcQ   = RegInit(0.U.asTypeOf(Pc()))
   private val s2_endOffsetQ = RegInit(0.U(CfiPositionWidth.W))
@@ -424,20 +402,18 @@ class SemantageTraceCache(implicit p: Parameters)
     s2_fromColdQ  := false.B
     s2_hitQ       := false.B
     s2_dupFilledQ := false.B
-  }.elsewhen(s15_validQ && io.fastS15Fire && !io.fastS15Flush && !io.coherencyFlush) {
+  }.elsewhen(io.fastMode && io.fastS15Fire && !io.fastS15Flush && !io.coherencyFlush) {
     s2_validQ     := s15_validQ
     s2_fromColdQ  := false.B
     s2_hitQ       := s15_hitQ
     s2_dupFilledQ := false.B
-    s2_bankBEnQ   := s15_needBankB
     s2_uopCntM1Q  := s15_uopCntM1Q
     s2_startPcQ   := s15_startPcQ
-  }.elsewhen(s1_validQ && !s1_isFastQ && io.s1_fire && !io.s1_flush && !io.coherencyFlush) {
+  }.elsewhen(!io.fastMode && io.s1_fire && !io.s1_flush && !io.coherencyFlush) {
     s2_validQ     := s1_validQ
     s2_fromColdQ  := s1_validQ
     s2_hitQ       := s1_anyHit
     s2_dupFilledQ := s1_dupFilledQ || s1_sameAsFill
-    s2_bankBEnQ   := s1_needBankB
     s2_uopCntM1Q  := s1_uopCntM1
     s2_startPcQ   := s1_startPcQ
     s2_endOffsetQ := s1_endOffsetQ
@@ -456,22 +432,23 @@ class SemantageTraceCache(implicit p: Parameters)
   // Keep already-latched S2 data intact unless io.s2_flush fires (prevents desyncing IBuffer enqPtr on delayed coherencyFlush)
   private val s2_hitOut  = io.enable && s2_validQ && s2_hitQ
   private val s2_bankA   = dataBankA.io.r.resp.data(0).uops
-  private val s2_bankB   = dataBankB.io.r.resp.data(0).uops
   private val s2_metaOut = metaBank.io.r.resp.data(0)
   private val s2_speBits = speSideband.io.r.resp.data(0).summary
 
   io.s2_respValid     := io.enable && s2_validQ
   io.s2_hit           := s2_hitOut
-  io.s2_bankBActive   := s2_hitOut && s2_bankBEnQ
+  io.s2_bankBActive   := false.B
   io.s2_uopCntM1      := s2_uopCntM1Q
-  io.s2_isRvcMask     := Mux(s2_hitOut, s2_metaOut.isRvcMask, 0.U)
-  io.s2_predTakenMask := Mux(s2_hitOut, s2_metaOut.predTakenMask, 0.U)
-  io.s2_endOffsets    := Mux(s2_hitOut, s2_metaOut.endOffsets, 0.U.asTypeOf(Vec(TcMaxUops, UInt(CfiPositionWidth.W))))
-  io.s2_brAttrs       := Mux(s2_hitOut, s2_metaOut.brAttrs, 0.U.asTypeOf(Vec(TcMaxUops, new BranchAttribute)))
+  io.s2_isRvcMask     := Mux(s2_hitOut, Cat(0.U((TcMaxUops - TcBankUops).W), s2_metaOut.isRvcMask), 0.U)
+  io.s2_predTakenMask := Mux(s2_hitOut, Cat(0.U((TcMaxUops - TcBankUops).W), s2_metaOut.predTakenMask), 0.U)
 
   for (k <- 0 until TcBankUops) {
-    io.s2_uops(k)              := Mux(s2_hitOut, s2_bankA(k), 0.U)
-    io.s2_uops(TcBankUops + k) := Mux(s2_hitOut && s2_bankBEnQ, s2_bankB(k), 0.U)
+    io.s2_uops(k)                    := Mux(s2_hitOut, s2_bankA(k), 0.U)
+    io.s2_uops(TcBankUops + k)       := 0.U
+    io.s2_endOffsets(k)              := Mux(s2_hitOut, s2_metaOut.endOffsets(k), 0.U)
+    io.s2_endOffsets(TcBankUops + k) := 0.U
+    io.s2_brAttrs(k)                 := Mux(s2_hitOut, s2_metaOut.brAttrs(k), 0.U.asTypeOf(new BranchAttribute))
+    io.s2_brAttrs(TcBankUops + k)    := 0.U.asTypeOf(new BranchAttribute)
   }
 
   io.s2_speSummary.valid      := s2_hitOut
@@ -512,11 +489,11 @@ class SemantageTraceCache(implicit p: Parameters)
   private val macroPendEpoch         = RegInit(0.U(TcEpochWidth.W))
   private val macroPendUopCnt        = RegInit(0.U(6.W))
   private val macroPendHasBr         = RegInit(false.B)
-  private val macroPendUops          = Reg(Vec(TcMaxUops, UInt(32.W)))
-  private val macroPendIsRvcMask     = RegInit(0.U(TcMaxUops.W))
-  private val macroPendPredTakenMask = RegInit(0.U(TcMaxUops.W))
-  private val macroPendEndOffsets    = Reg(Vec(TcMaxUops, UInt(CfiPositionWidth.W)))
-  private val macroPendBrAttrs       = Reg(Vec(TcMaxUops, new BranchAttribute))
+  private val macroPendUops          = Reg(Vec(TcBankUops, UInt(32.W)))
+  private val macroPendIsRvcMask     = RegInit(0.U(TcBankUops.W))
+  private val macroPendPredTakenMask = RegInit(0.U(TcBankUops.W))
+  private val macroPendEndOffsets    = Reg(Vec(TcBankUops, UInt(CfiPositionWidth.W)))
+  private val macroPendBrAttrs       = Reg(Vec(TcBankUops, new BranchAttribute))
   private val macroPendSpeSummary    = RegInit(0.U(TcSpeSumWidth.W))
 
   macroPendSetW := macroPendSet
@@ -544,8 +521,8 @@ class SemantageTraceCache(implicit p: Parameters)
     (s2_takenQ === io.fillTaken) &&
     (s2_fsIsOffQ === io.fillFsIsOff)
   private val fillEpochOk  = (s2_startEpoch === flushEpoch) && !io.coherencyFlush
-  // Anti-pollution: require >= 2 uops or at least one branch in the trace, and valid count within 1..32
-  private val fillCountOk  = (io.fillUopCnt >= 1.U) && (io.fillUopCnt <= TcMaxUops.U)
+  // Rev 6.0-M1: Compact 16-uop TC anti-pollution: cache 1..16 uop traces (>= 2 uops or hasBranch); >16 uop straight-line flows cold
+  private val fillCountOk  = (io.fillUopCnt >= 1.U) && (io.fillUopCnt <= TcBankUops.U)
   private val fillAntiPoll = (io.fillUopCnt >= 2.U) || io.fillHasBranch
   private val normalFillOk = !io.fillIsMacro && fillKeyMatch && !s2_hitOut && !s2_dupFilledQ && fillEpochOk
   private val normalFillWrite = io.enable && sramReady && io.fillValid && normalFillOk &&
@@ -574,11 +551,14 @@ class SemantageTraceCache(implicit p: Parameters)
 
   private val wUopCntW        = Mux(macroCommitWrite, macroPendUopCnt, io.fillUopCnt)
   private val wHasBrW         = Mux(macroCommitWrite, macroPendHasBr, io.fillHasBranch)
-  private val wUopsW          = Mux(macroCommitWrite, macroPendUops, io.fillUops)
-  private val wIsRvcMaskW     = Mux(macroCommitWrite, macroPendIsRvcMask, io.fillIsRvcMask)
-  private val wPredTakenMaskW = Mux(macroCommitWrite, macroPendPredTakenMask, io.fillPredTakenMask)
-  private val wEndOffsetsW    = Mux(macroCommitWrite, macroPendEndOffsets, io.fillEndOffsets)
-  private val wBrAttrsW       = Mux(macroCommitWrite, macroPendBrAttrs, io.fillBrAttrs)
+  private val fillUopsLo          = VecInit(io.fillUops.take(TcBankUops))
+  private val fillEndOffsetsLo    = VecInit(io.fillEndOffsets.take(TcBankUops))
+  private val fillBrAttrsLo       = VecInit(io.fillBrAttrs.take(TcBankUops))
+  private val wUopsW              = Mux(macroCommitWrite, macroPendUops, fillUopsLo)
+  private val wIsRvcMaskW         = Mux(macroCommitWrite, macroPendIsRvcMask, io.fillIsRvcMask(TcBankUops - 1, 0))
+  private val wPredTakenMaskW     = Mux(macroCommitWrite, macroPendPredTakenMask, io.fillPredTakenMask(TcBankUops - 1, 0))
+  private val wEndOffsetsW        = Mux(macroCommitWrite, macroPendEndOffsets, fillEndOffsetsLo)
+  private val wBrAttrsW           = Mux(macroCommitWrite, macroPendBrAttrs, fillBrAttrsLo)
   private val wSpeSummaryW    = Mux(macroCommitWrite, macroPendSpeSummary, io.fillSpeSummary)
 
   private val s1SameSetHit     = s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush && (wSetW === s1_setQ)
@@ -599,10 +579,8 @@ class SemantageTraceCache(implicit p: Parameters)
   fillTagEntry.epoch     := flushEpoch
 
   private val fillBankAEntry = Wire(new TcDataBankEntry)
-  private val fillBankBEntry = Wire(new TcDataBankEntry)
   for (k <- 0 until TcBankUops) {
     fillBankAEntry.uops(k) := wUopsW(k)
-    fillBankBEntry.uops(k) := wUopsW(TcBankUops + k)
   }
 
   private val fillSpeEntry = Wire(new TcSpeSidebandEntry)
@@ -616,7 +594,6 @@ class SemantageTraceCache(implicit p: Parameters)
 
   tagSram.io.w.apply(fillDoWrite, fillTagEntry, wSetW, UIntToOH(fillVictimWay, TcWays))
   dataBankA.io.w.apply(fillDoWrite, fillBankAEntry, fillLineAddr, 1.U(1.W))
-  dataBankB.io.w.apply(fillDoWrite && fillCntM1(4), fillBankBEntry, fillLineAddr, 1.U(1.W))
   speSideband.io.w.apply(fillDoWrite, fillSpeEntry, fillLineAddr, 1.U(1.W))
   metaBank.io.w.apply(fillDoWrite, fillMetaEntry, fillLineAddr, 1.U(1.W))
 
@@ -627,9 +604,9 @@ class SemantageTraceCache(implicit p: Parameters)
     macroPendValid     := false.B
     macroCheckS1Valid  := false.B
   }.otherwise {
-    when(s1_validQ && !s1_isFastQ && s1_anyHit && io.s1_fire && !io.s1_flush) {
+    when(!io.fastMode && s1_validQ && s1_anyHit && io.s1_fire && !io.s1_flush) {
       plruFF(s1_setQ) := plruUpdate(plruFF(s1_setQ), s1_hitWay)
-    }.elsewhen(s15_validQ && s15_hitQ && io.fastS15Fire && !io.fastS15Flush) {
+    }.elsewhen(io.fastMode && s15_validQ && s15_hitQ && io.fastS15Fire && !io.fastS15Flush) {
       plruFF(s15_setQ) := plruUpdate(plruFF(s15_setQ), s15_hitWayQ)
     }
     when(fillDoWrite) {
@@ -664,11 +641,11 @@ class SemantageTraceCache(implicit p: Parameters)
       macroPendEpoch         := flushEpoch
       macroPendUopCnt        := io.fillUopCnt
       macroPendHasBr         := io.fillHasBranch
-      macroPendUops          := io.fillUops
-      macroPendIsRvcMask     := io.fillIsRvcMask
-      macroPendPredTakenMask := io.fillPredTakenMask
-      macroPendEndOffsets    := io.fillEndOffsets
-      macroPendBrAttrs       := io.fillBrAttrs
+      macroPendUops          := fillUopsLo
+      macroPendIsRvcMask     := io.fillIsRvcMask(TcBankUops - 1, 0)
+      macroPendPredTakenMask := io.fillPredTakenMask(TcBankUops - 1, 0)
+      macroPendEndOffsets    := fillEndOffsetsLo
+      macroPendBrAttrs       := fillBrAttrsLo
       macroPendSpeSummary    := io.fillSpeSummary
     }
   }

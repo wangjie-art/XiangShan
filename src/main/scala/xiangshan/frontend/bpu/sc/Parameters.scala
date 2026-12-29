@@ -36,7 +36,7 @@ case class ScParameters(
     ImliTableInfo:       ScTableInfo = new ScTableInfo(128, 8),
     BiasTableInfo:       ScTableInfo = new ScTableInfo(128, 0),
     SemCrcuTableInfo:    ScTableInfo = new ScTableInfo(256, 16), // Phase 4fix14a: 256-set x 16b CRCU (confidence-gated |ctr|>=8)
-    SemPpuTableInfo:     ScTableInfo = new ScTableInfo(512, 16), // Phase 4fix14a: 512-set (9b idx) x 16b full-power PPU table
+    SemPpuTableInfo:     ScTableInfo = new ScTableInfo(256, 16), // Phase 8b: 256-set sweet spot (2x faster 50k warmup, matches 16a)
     NumWays:             Int = 8,
     BiasUseTageBitWidth: Int = 2,    // use tage_taken as index bits
     PathEnable:          Boolean = true,
@@ -47,7 +47,7 @@ case class ScParameters(
     SemEnable:           Boolean = true,
     CtrWidth:            Int = 6,
     ThresholdWidth:      Int = 13,
-    ThresholdInit:       Int = 1130, // magic number,greater than min and less than max
+    ThresholdInit:       Int = 1280, // Phase 8b: calibrated for 8 base + 2 gated sem tables (>>4=80, >>5=40, >>6=20) to curb S3Sc over-flip
     NumBanks:            Int = 4, // Phase 4fix9: 2 -> 4 banks to halve t0_writeConflict (was 10.24%/cyc)
     WriteBufferSize:     Int = 4,
     EnableScTrace:       Boolean = false

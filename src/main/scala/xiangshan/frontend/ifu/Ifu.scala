@@ -234,7 +234,6 @@ class Ifu(implicit p: Parameters) extends IfuModule
     tc.io.filterEndOff   := filterReq.endOffset
     tc.io.filterTaken    := filterReq.taken
     tc.io.s0_reqValid    := fastProbe || (s0_tcEligible && (s0_coldTcBank === b.B))
-    tc.io.s0_isFast      := fastProbe
     tc.io.s0_stall       := false.B
     tc.io.s0_flush       := Mux(fastProbe, false.B, s0_flush)
     tc.io.s0_squash      := tcFastS0Squash
@@ -636,22 +635,13 @@ class Ifu(implicit p: Parameters) extends IfuModule
   frontendTrigger.io.frontendTrigger := io.frontendTrigger
   private val s2_alignTriggered = frontendTrigger.io.triggered
 
-  /* ** Phase 9b: Pure-FF Cold-S1/S2 Overlap + Smart TC Re-Entry (breaks Cold-Path Sticky Trap, cuts Cold->TC bubble 2->1 cyc) ** */
-  // Cold S1 draining cleanly to S2 (s1_fire) does not use tagSram.r -> TC F0 can safely overlap in parallel using s1_isFastQ.
-  // Cold S2 stalling on !io.toIBuffer.ready blocks NEW TC F0 launches (protects 470.lbm & tc_s1_hold) without flushing in-flight F1/F1.5.
-  private val ifuColdS1Clean = !s1_valid || (
-    s1_fire && !s1_flush &&
-    !s1_prevEndHalfRviInfo.valid && !s1_totalEndIsHalfRvi &&
-    !s1_icacheMetaIn(0).isUncache && s1_icacheMetaIn(0).exception.isNone &&
-    !s1_icacheMetaIn(0).isBackendException && !s1_icacheMetaIn(0).hasSatpFlush
-  )
-  private val ifuColdS2Clean = !s2_valid || (
-    !s2_prevEndIsHalfRviInfo.valid && !s2_totalEndHalfRvi.valid &&
-    !s2_useUncacheFetch && !s2_icacheMeta(0).exception.hasException && !wbValidWire
-  )
-  private val ifuColdAllowTc   = !s0_valid && !s0_prevEndIsHalfRvi && ifuColdS1Clean && ifuColdS2Clean
-  private val coldPipeEmpty    = io.fromICache.mainPipeEmpty && ifuColdAllowTc
-  private val tcColdS1Overlap  = io.fromICache.mainPipeEmpty && !s0_valid && s1_valid && ifuColdAllowTc
+  /* ** Phase 4fix4: Zero-stall Cold-S2 overlap gated on pure-FF io.toIBuffer.ready (allowEnq) ** */
+  // When Cold S2 is draining THIS cycle (io.toIBuffer.ready === true), pre-warm TC F0 in parallel (recovers 410.bwaves +5%);
+  // when Cold S2 is stalled by ibufFull (!io.toIBuffer.ready), stay blocked (protects 470.lbm +6.2% & tc_s1_hold).
+  private val ifuColdEmpty = !s0_valid && !s1_valid && (!s2_valid || io.toIBuffer.ready) &&
+    !s0_prevEndIsHalfRvi && !s1_prevEndHalfRviInfo.valid && !s2_prevEndIsHalfRviInfo.valid &&
+    !s2_totalEndHalfRvi.valid && !s2_useUncacheFetch && !wbValidWire
+  private val coldPipeEmpty = io.fromICache.mainPipeEmpty && ifuColdEmpty
 
   private val tcMissValidReg   = RegInit(false.B)
   private val tcMissFtqIdxReg  = RegInit(0.U.asTypeOf(new FtqPtr))
@@ -782,28 +772,15 @@ class Ifu(implicit p: Parameters) extends IfuModule
   // Phase 4fix6: Pure-FF 6-bit Mini-Tag F0 Presence Filter eliminates ~94% of 2-cycle tcFastHoldMainPipe miss penalties & partial drops
   private val tcFastS0MayHit0 = Mux(tcFastS0Bank0, traceCacheBanks(1).io.filterMayHit, traceCacheBanks(0).io.filterMayHit)
   private val tcFastS0MayHit1 = Mux(tcFastS0Bank1, traceCacheBanks(1).io.filterMayHit, traceCacheBanks(0).io.filterMayHit)
-  tcFastS0Fire0      := tcFastMode && (!s2_valid || io.toIBuffer.ready) && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked && tcFastS0MayHit0
+  tcFastS0Fire0      := tcFastMode && tcPeekEligible(tcFastS0Req0) && !tcFastS0Blocked && tcFastS0MayHit0
   tcFastS0Bank1Fire  := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && (tcFastS0Bank0 =/= tcFastS0Bank1) && tcFastS0MayHit1
   // Phase 3.6: Gate Same-PC 2x replay on s2_ready so IBuffer backpressure never inflates tc_s1_hold
   tcFastS0SamePcFire := tcFastS0Fire0 && tcFastS0PairAllowed && tcPeekEligible(tcFastS0Req1) && tcFastS0SamePcAllowed && s2_ready
   tcFastS0Fire1      := tcFastS0Bank1Fire || tcFastS0SamePcFire
   tcFastS0Squash     := false.B
 
-  // Phase 9b: Smart TC Re-Entry (Pure-FF, 3.0 GHz clean) — breaks the Cold-Path Sticky Trap!
-  // When Cold Path is active (!coldPipeEmpty) and head pair is a TC Dual-Hit that Cold Path CANNOT 2-fetch,
-  // hold ICacheMainPipe so the in-flight Cold block drains into IFU S1 and TC Dual-Bank re-enters with only 1 bubble cycle.
-  private val tcReenterDualMayHit = tcFastS0MayHit0 &&
-    (((tcFastS0Bank0 =/= tcFastS0Bank1) && tcFastS0MayHit1) || tcFastS0SamePcAllowed)
-  private val tcReenterColdCannotTwoFetch = !(io.fromICache.wayLookupCanTwoFetch && fromFtq.tcPeek.rawTwoFetchValid)
-  private val tcReenterHold = enableTcTrueBypass && !coldPipeEmpty &&
-    !io.coherencyFlush && !backendRedirect && !wbRedirect.valid && !uncacheRedirect.valid &&
-    (tcFastInFlightCnt === 0.U) && !tcFastS0MissBlocked &&
-    tcPeekEligible(tcPeek0) && tcPeekEligible(tcPeek1) && tcFastS0PairAllowed &&
-    tcReenterDualMayHit && tcReenterColdCannotTwoFetch && s2_ready &&
-    !s0_prevEndIsHalfRvi && !s1_prevEndHalfRviInfo.valid && !s1_totalEndIsHalfRvi
-
   // 3.0 GHz STA: Pure-FF / SRAM-free ICacheMainPipe hold! Drops on the exact cycle F1.5 detects a miss (zero extra bubble).
-  io.fromICache.tcFastHoldMainPipe := tcFastS0Fire0 || tcFastS1Valid0 || (tcFastS15Valid0 && !tcFastS15Miss0) || tcReenterHold
+  io.fromICache.tcFastHoldMainPipe := tcFastS0Fire0 || tcFastS1Valid0 || (tcFastS15Valid0 && !tcFastS15Miss0)
 
   when(tcFastHardFlush || tcFastS15Miss0 || tcFastS15Flush0 || tcFastS15PartialDrop) {
     tcFastS1Valid0 := false.B
@@ -978,8 +955,6 @@ class Ifu(implicit p: Parameters) extends IfuModule
   XSPerfAccumulate("tc_fast_samepc_dual_probe", tcFastS0SamePcFire)
   XSPerfAccumulate("tc_fast_samepc_dual_consume", tcFastS15DualFire && tcFastS15SamePc)
   XSPerfAccumulate("tc_fast_yield_two_fetch", tcFastMode && tcShouldYieldToTwoFetch)
-  XSPerfAccumulate("tc_fast_reenter_hold", tcReenterHold)
-  XSPerfAccumulate("tc_fast_cold_s1_overlap", tcFastS0Fire0 && tcColdS1Overlap)
 
   /* ** Wangjie Rev 4.0 + Phase 3.5 Dual-Bank + Same-PC 2x TC-1K Hot-Path Bypass, Self-Check & Cold TFB Commit ** */
   private val tcFastPipelineActive = tcFastS0Fire0 || tcFastS1Valid0 || tcFastS15Valid0

@@ -250,7 +250,7 @@ object FuConfig {
     srcData = Seq(Seq(NoData())), // pc + 4 / pc + imm
     piped = true,
     writeIntRf = true,
-    immType = Set(Imm_U()),
+    immType = Set(Imm_U(), Imm_LUI32()),
   )
 
   val BrhCfg: FuConfig = FuConfig (

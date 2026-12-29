@@ -170,11 +170,6 @@ class CommonHR(implicit p: Parameters) extends CommonHRModule with Helpers with 
     1.U -> Cat(s3_rawNewCommonHR.ghr(GhrHistoryLength - 2, 0), 1.U(1.W)),
     2.U -> Cat(s3_rawNewCommonHR.ghr(GhrHistoryLength - 3, 0), 3.U(2.W))
   ))
-  // Phase 9a (Route B): Forward-only conditional seg1 also shifts BW history left by 1 with 0 shifted in (exact match to getNewHR)
-  s3_newCommonHR.bw := MuxLookup(io.s3Update.macroCondShift, s3_rawNewCommonHR.bw)(Seq(
-    1.U -> Cat(s3_rawNewCommonHR.bw(BWHistoryLength - 2, 0), 0.U(1.W)),
-    2.U -> Cat(s3_rawNewCommonHR.bw(BWHistoryLength - 3, 0), 0.U(2.W))
-  ))
 
   /*
    * ghr/bw is not involved in prediction during redirect; used here as a placeholder

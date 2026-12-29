@@ -472,6 +472,89 @@ class FusedLui32w(pair: Seq[Valid[UInt]])(implicit p: Parameters)
   XSDebug(isValid, p"[fusedLui32w] instr0=${Hexadecimal(instr(0))} instr1=${Hexadecimal(instr(1))}\n")
 }
 
+// Rev 6.0-M1 (RISC-V Native Fusion): PC-relative 32-bit address formation (ARM64 ADRP+ADD equivalent)
+// Source: `auipc rd, imm20` + `addi rd, rd, imm12`
+// Target: `auipc rd, combined_imm32` (LinkUnit with SelImm.IMM_LUI32)
+class FusedAuipcAddi(pair: Seq[Valid[UInt]])(implicit p: Parameters)
+  extends BaseFusionCase(pair) {
+  def inst1Cond     = instr(0) === Instructions.AUIPC
+  def inst2Cond     = instr(1) === Instructions.ADDI
+  def inst1Imm      = instr(0)(31, 12)
+  def inst2Imm      = instr(1)(31, 20)
+  def combinedUpper = Mux(inst2Imm(11), inst1Imm - 1.U, inst1Imm)
+  def imm32         = Cat(combinedUpper, inst2Imm)
+  // Guard 32-bit signed underflow (0x80000_000 + neg) and +2GiB pcOffset overflow (0x7FFFF_FC0..0x7FFFF_FFF)
+  def noUnderflow   = !(inst1Imm === "h80000".U && inst2Imm(11))
+  def noOverflow    = !(combinedUpper === "h7ffff".U && inst2Imm(11, 6).andR)
+
+  def isValid: Bool = inst1Cond && inst2Cond && withSameDest && destToRs1 && noUnderflow && noOverflow
+
+  override def selImm: Option[UInt] = Some(SelImm.IMM_LUI32)
+  override def getImm: Option[UInt] = Some(imm32)
+
+  def fusionName: String = "auipc_addi"
+}
+
+// Rev 6.0-M1 (RISC-V Native Fusion): sign-extend byte (64-bit shifts)
+// Source: `slli r1, r0, 56` + `srai r1, r1, 56`
+// Target: `sext.b r1, r0`
+class FusedSextb(pair: Seq[Valid[UInt]])(implicit p: Parameters) extends BaseFusionCase(pair) {
+  def inst1Cond = instr(0) === Instructions.SLLI && inst1.SHAMT6 === 56.U
+  def inst2Cond = instr(1) === Instructions.SRAI && inst2.SHAMT6 === 56.U
+
+  def isValid: Bool = inst1Cond && inst2Cond && withSameDest && destToRs1
+  override def fuOpType: Option[UInt => UInt] = Some((_: UInt) => ALUOpType.sextb)
+  override def src2Type: Option[Int] = Some(SrcType.reg.litValue.toInt)
+  override def lsrc2NeedZero: Boolean = true
+
+  def fusionName: String = "slli56_srai56"
+}
+
+// Rev 6.0-M1 (RISC-V Native Fusion): sign-extend byte (32-bit word shifts)
+// Source: `slliw r1, r0, 24` + `sraiw r1, r1, 24`
+// Target: `sext.b r1, r0`
+class FusedSextbW(pair: Seq[Valid[UInt]])(implicit p: Parameters) extends BaseFusionCase(pair) {
+  def inst1Cond = instr(0) === Instructions.SLLIW && inst1.SHAMT5 === 24.U
+  def inst2Cond = instr(1) === Instructions.SRAIW && inst2.SHAMT5 === 24.U
+
+  def isValid: Bool = inst1Cond && inst2Cond && withSameDest && destToRs1
+  override def fuOpType: Option[UInt => UInt] = Some((_: UInt) => ALUOpType.sextb)
+  override def src2Type: Option[Int] = Some(SrcType.reg.litValue.toInt)
+  override def lsrc2NeedZero: Boolean = true
+
+  def fusionName: String = "slliw24_sraiw24"
+}
+
+// Rev 6.0-M1 (RISC-V Native Fusion): sign-extend halfword (64-bit shifts)
+// Source: `slli r1, r0, 48` + `srai r1, r1, 48`
+// Target: `sext.h r1, r0`
+class FusedSexth64(pair: Seq[Valid[UInt]])(implicit p: Parameters) extends BaseFusionCase(pair) {
+  def inst1Cond = instr(0) === Instructions.SLLI && inst1.SHAMT6 === 48.U
+  def inst2Cond = instr(1) === Instructions.SRAI && inst2.SHAMT6 === 48.U
+
+  def isValid: Bool = inst1Cond && inst2Cond && withSameDest && destToRs1
+  override def fuOpType: Option[UInt => UInt] = Some((_: UInt) => ALUOpType.sexth)
+  override def src2Type: Option[Int] = Some(SrcType.reg.litValue.toInt)
+  override def lsrc2NeedZero: Boolean = true
+
+  def fusionName: String = "slli48_srai48"
+}
+
+// Rev 6.0-M1 (RISC-V Native Fusion): sign-extend 32-bit word (64-bit shifts)
+// Source: `slli r1, r0, 32` + `srai r1, r1, 32`
+// Target: `addw r1, r0, zero` (`sext.w`)
+class FusedSextw(pair: Seq[Valid[UInt]])(implicit p: Parameters) extends BaseFusionCase(pair) {
+  def inst1Cond = instr(0) === Instructions.SLLI && inst1.SHAMT6 === 32.U
+  def inst2Cond = instr(1) === Instructions.SRAI && inst2.SHAMT6 === 32.U
+
+  def isValid: Bool = inst1Cond && inst2Cond && withSameDest && destToRs1
+  override def fuOpType: Option[UInt => UInt] = Some((_: UInt) => ALUOpType.addw)
+  override def src2Type: Option[Int] = Some(SrcType.reg.litValue.toInt)
+  override def lsrc2NeedZero: Boolean = true
+
+  def fusionName: String = "slli32_srai32"
+}
+
 class FusionDecodeInfo extends Bundle {
   val rs2FromRs1 = Output(Bool())
   val rs2FromRs2 = Output(Bool())
@@ -555,7 +638,12 @@ class FusionDecoder(implicit p: Parameters) extends XSModule {
       new FusedLogiclsb(pair),
       new FusedLogicZexth(pair),
       new FusedLui32(pair),
-      new FusedLui32w(pair)
+      new FusedLui32w(pair),
+      new FusedAuipcAddi(pair),
+      new FusedSextb(pair),
+      new FusedSextbW(pair),
+      new FusedSexth64(pair),
+      new FusedSextw(pair)
     )
     val fire = io.in(i).valid && io.inReady(i)
     val instrPairValid = RegEnable(VecInit(pair.map(_.valid)).asUInt.andR, false.B, io.inReady(i))

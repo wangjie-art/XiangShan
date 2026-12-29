@@ -647,15 +647,17 @@ class SemantageSpe(implicit p: Parameters)
     Mux(s1_brOpHits(w), s1_semPacked(w)._1, 0.U(16.W))
   })
   private val s1_crossDepAny   = VecInit(s1_semPacked.map(_._2)).asUInt.orR
+  // Phase 8a: Restrict PPU hit mask to the exact way selected by PriorityMux to eliminate intra-block multi-branch aliasing
+  private val s1_primaryBrOpOH = VecInit(PriorityEncoderOH(s1_brOpHits)).asUInt
   private val s1_mergedSemFeat = Mux(s1_brOpHits.asUInt.orR, PriorityMux(s1_brOpHits, s1_semFeats), 0.U(16.W))
-  private val s2_brOpHitMask   = RegEnable(s1_brOpHits.asUInt, 0.U(SpeGehlWays.W), s1_fire)
+  private val s2_brOpHitMask   = RegEnable(s1_primaryBrOpOH, 0.U(SpeGehlWays.W), s1_fire)
   private val s2_crossDepAny   = RegEnable(s1_crossDepAny, false.B, s1_fire)
 
   io.toSc.enable            := io.enable
   io.toSc.s0_crcuFlowFeat   := s0_crcuFlowFeat
   io.toSc.s0_hasCrcuFlowCtx := s0_hasCrcuFlowCtx
   io.toSc.s1_ppuFeat        := s1_mergedSemFeat
-  io.toSc.s1_brOpHitMask    := s1_brOpHits.asUInt
+  io.toSc.s1_brOpHitMask    := s1_primaryBrOpOH
 
   io.speOverrideVec := VecInit.fill(NumBtbResultEntries)(false.B)
   io.speTakenVec    := VecInit.fill(NumBtbResultEntries)(false.B)
