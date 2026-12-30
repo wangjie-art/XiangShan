@@ -63,6 +63,7 @@ class OOOToPrefetchIO(implicit p: Parameters) extends PrefetchBundle {
 class DCacheToPrefetchIO(implicit p: Parameters) extends PrefetchBundle {
   val sms_agt_evict_req = DecoupledIO(new AGTEvictReq())
   val refillTrain = ValidIO(new TrainReqBundle)
+  val refillData = Output(UInt(blockBits.W))
 }
 
 class TrainSourceIO(implicit p: Parameters) extends PrefetchBundle {
@@ -158,6 +159,8 @@ class PrefetcherWrapper(implicit p: Parameters) extends PrefetchModule {
   val IdxStreamStride = prefetcherSeq.indexWhere(_.isInstanceOf[StreamStrideParams])
   val HasBerti = prefetcherSeq.exists(_.isInstanceOf[BertiParams])
   val IdxBerti = prefetcherSeq.indexWhere(_.isInstanceOf[BertiParams])
+  val HasAoPDmp = prefetcherSeq.exists(_.isInstanceOf[AoPDmpParams])
+  val IdxAoPDmp = prefetcherSeq.indexWhere(_.isInstanceOf[AoPDmpParams])
   val modeStrideBertiDefault = coreParams.modeStrideBerti // default is strideOnBertiOff
 
   private val Seq(bothOff, strideOnBertiOff, strideOffBertiOn, bothOn) = Seq(0, 1, 2, 3)
@@ -307,6 +310,38 @@ class PrefetcherWrapper(implicit p: Parameters) extends PrefetchModule {
     l2_pf_arb.io.in(IdxBerti) <> pf.io.l2_req
     l3_pf_arb.io.in(IdxBerti) <> pf.io.l3_req
 
+  })
+
+  val aopDmpOpt: Option[AoPDmpPrefetcher] = if (HasAoPDmp) Some(Module(new AoPDmpPrefetcher())) else None
+  aopDmpOpt.foreach(pf => {
+    val enableAoPDmp = Constantin.createRecord(s"pf_enableAoPDmp$hartId", initValue = true)
+    pf.io.enable := enableAoPDmp && l1D_pf_enable
+    pf.io.fdbkDegree := 1.U
+    pf.io.l2PfqBusy := io.pfCtrlFromTile.l2PfqBusy
+    pf.io.refillTrain := io.fromDCache.refillTrain
+    pf.io.refillData := io.fromDCache.refillData
+
+    for (i <- 0 until LD_TRAIN_WIDTH) {
+      val source = io.trainSource.s3_load(i)
+      pf.io.ld_in(i).valid := source.valid && source.bits.isFirstIssue && !source.bits.isHwPrefetch
+      pf.io.ld_in(i).bits := source.bits
+      pf.io.ld_in(i).bits.pc := Mux(
+        io.trainSource.s3_ptrChasing(i),
+        s2_loadPcVec(i),
+        s3_loadPcVec(i)
+      )
+    }
+    for (i <- 0 until ST_TRAIN_WIDTH) {
+      pf.io.st_in(i).valid := false.B
+      pf.io.st_in(i).bits := DontCare
+    }
+
+    io.tlb_req(IdxAoPDmp) <> pf.io.tlb_req
+    pf.io.pmp_resp := io.pmp_resp(IdxAoPDmp)
+
+    l1_pf_arb.io.in(IdxAoPDmp) <> pf.io.l1_req
+    l2_pf_arb.io.in(IdxAoPDmp) <> pf.io.l2_req
+    l3_pf_arb.io.in(IdxAoPDmp) <> pf.io.l3_req
   })
 
   /**
