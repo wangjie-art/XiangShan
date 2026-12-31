@@ -496,8 +496,9 @@ class Sc(implicit p: Parameters) extends BasePredictor with HasScParameters with
     VecInit(Seq.fill(ResolveEntryBranchNumber)(VecInit(Seq.fill(NumWays)(false.B))))
   t1_writeValidVec.zip(t1_writeTakenVec).zip(t1_branchesWayIdxVec).zip(t1_branchesScIdxVec).zipWithIndex.foreach {
     case ((((valid, taken), writeIdx), oldIdx), i) =>
-      val scWrong = taken =/= t1_meta.scPred(oldIdx)
-      val needUpdate = valid && t1_meta.tagePredValid(oldIdx) &&
+      val scWrong    = taken =/= t1_meta.scPred(oldIdx)
+      val scDisagree = t1_meta.scPred(oldIdx) =/= t1_meta.tagePred(oldIdx)
+      val needUpdate = valid && t1_meta.tagePredValid(oldIdx) && scDisagree &&
         (scWrong || !t1_meta.sumAboveThres(oldIdx))
       thresholdWayMask(i)(writeIdx) := needUpdate
       thresholdDirMask(i)(writeIdx) := scWrong

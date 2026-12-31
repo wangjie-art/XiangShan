@@ -416,6 +416,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
   private val s2_totalEndHalfRvi      = RegEnable(s1_totalEndHalfRvi, s1_fire)
 
   private val s2_instrCount           = RegEnable(s1_instrCount, s1_fire)
+  private val s2_firstInstrCount      = RegEnable(s1_firstInstrCount, s1_fire)
   private val s2_alignedInstrValid    = RegEnable(s1_alignedInstrValid, s1_fire)
   private val s2_icacheMeta           = RegEnable(s1_icacheMeta, s1_fire)
   private val s2_alignedInstrVec      = RegEnable(s1_alignedInstrVec, s1_fire)
@@ -834,21 +835,22 @@ class Ifu(implicit p: Parameters) extends IfuModule
   io.ucPrevEndIsHalfRvi := s0_prevEndIsHalfRvi
   io.ucCurEnqPtr        := s1_prevIBufEnqPtrDup.head
 
+  private val s2_ucBlock0InstrCount = Mux(s2_secondValid, s2_firstInstrCount, s2_instrCount)
   private val s2_ucFillEligible = s2_fire &&
     !s2_flush &&
     s2_firstValid &&
-    !s2_secondValid &&
+    (!s2_secondValid || !s2_icacheMeta(1).exception.hasException) &&
     !s2_useUncacheFetch &&
     !s2_prevEndIsHalfRviInfo.valid &&
-    !s2_totalEndHalfRvi.valid &&
+    !s2_firstEndHalfRvi.valid &&
     !s2_icacheMeta(0).exception.hasException &&
-    !s2_rvcException.hasException &&
+    !s2_firstHasRvcIll &&
     !s2_icacheMeta(0).isBackendException &&
     !s2_icacheMeta(0).hasSatpFlush &&
     !s2_icacheMeta(0).isUncache &&
     !io.frontendTrigger.tEnableVec.asUInt.orR &&
-    (s2_instrCount > 0.U) &&
-    (s2_instrCount <= FetchBlockInstNum.U)
+    (s2_ucBlock0InstrCount > 0.U) &&
+    (s2_ucBlock0InstrCount <= FetchBlockInstNum.U)
 
   private def unalignRight[T <: Data](in: Vec[T], sh: UInt, zero: T): Vec[T] = {
     VecInit((0 until FetchBlockInstNum).map { rawIdx =>
@@ -876,7 +878,7 @@ class Ifu(implicit p: Parameters) extends IfuModule
   s2_ucFillBits.startVAddr     := s2_fetchBlock(0).startVAddr.toUInt
   s2_ucFillBits.taken          := s2_fetchBlock(0).takenCfiOffset.valid
   s2_ucFillBits.takenCfiOffset := s2_fetchBlock(0).takenCfiOffset.bits
-  s2_ucFillBits.instrCount     := s2_instrCount
+  s2_ucFillBits.instrCount     := s2_ucBlock0InstrCount
   s2_ucFillBits.payload        := s2_ucPayload
 
   private val wb_ucFillValid = RegNext(s2_ucFillEligible && !backendRedirect, false.B)

@@ -241,16 +241,17 @@ class NovaUopCache(implicit p: Parameters) extends FrontendModule with HalfAlign
     (prefReq0.ftqIdx === req0.ftqIdx) &&
     !prefReq0.backendException.hasException
 
-  // Case 2: WayLookup non-empty & single-fetch (never downgrades eligible 2-fetch)
-  private val twoFetchEligible = req1Valid && io.icache.wayLookupTwoValid
+  // Case 2: WayLookup non-empty; stay in 1-cycle streaming whenever hitInstrCount >= DecodeWidth,
+  // yielding to ICache+IFU 2-fetch only for tiny blocks (< DecodeWidth) when 2 blocks are ready.
+  private val twoFetchEligible     = req1Valid && io.icache.wayLookupTwoValid
+  private val twoFetchPreferICache = twoFetchEligible && (hitInstrCount < DecodeWidth.U)
   private val canCase2 = commonQual &&
     !io.icache.wayLookupEmpty &&
     io.icache.wayLookupValid &&
-    io.icache.wayLookupHeadSafe &&
-    !twoFetchEligible
+    io.icache.wayLookupHeadSafe
 
   private val bypassCase1 = canCase1 && tagHit
-  private val bypassCase2 = !canCase1 && canCase2 && tagHit
+  private val bypassCase2 = !canCase1 && canCase2 && tagHit && !twoFetchPreferICache
   private val bypassFire  = bypassCase1 || bypassCase2
 
   io.icache.bypassCase1 := bypassCase1
@@ -402,6 +403,7 @@ class NovaUopCache(implicit p: Parameters) extends FrontendModule with HalfAlign
   XSPerfAccumulate("nova_uc_lookup_case2", !canCase1 && canCase2)
   XSPerfAccumulate("nova_uc_hit_case1", bypassCase1)
   XSPerfAccumulate("nova_uc_hit_case2", bypassCase2)
+  XSPerfAccumulate("nova_uc_case2_yield_2fetch", !canCase1 && canCase2 && tagHit && twoFetchPreferICache)
   XSPerfAccumulate("nova_uc_enq_fire", s1_fire)
   XSPerfAccumulate("nova_uc_fill", doFill)
   XSPerfAccumulate("nova_uc_invalidate", io.invalidate)
