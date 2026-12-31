@@ -513,6 +513,7 @@ class ICachePrefetchPipe(implicit p: Parameters) extends ICacheModule
    * ***************************************************************************** */
   // tell ICache top when handling itlb miss
   io.perf.pendingItlbMiss := s1_valid && !tlbFinish
+  io.perf.idle            := !s1_valid && !s2_valid
 
   // the number of bpu flush
   XSPerfAccumulate("bpuS0Flush", fromBpuS0Flush)

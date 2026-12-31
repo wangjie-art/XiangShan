@@ -242,6 +242,13 @@ class FrontendInlinedImp(outer: FrontendInlined) extends FrontendInlinedImpBase(
   // ICache-Backend
   icache.io.csrPfEnable := RegNext(csrCtrl.pfCtrl.l1I_pf_enable)
   icache.io.fencei      := RegNext(io.fencei)
+  icache.io.l0Invalidate := sfence.valid ||
+    tlbCsr.satp.changed ||
+    tlbCsr.vsatp.changed ||
+    tlbCsr.hgatp.changed ||
+    tlbCsr.priv.virtChanged ||
+    (tlbCsr.priv.imode =/= RegNext(tlbCsr.priv.imode, 3.U)) ||
+    csrCtrl.distributeCsr.w.valid
 
   // IFU-Ibuffer
   ifu.io.toIBuffer <> ibuffer.io.in

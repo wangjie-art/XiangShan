@@ -577,6 +577,7 @@ class ICacheMainPipe(implicit p: Parameters) extends ICacheModule
   io.perf.rawHits := s1_sramHits(0) // FIXME
   // tell ICache top when handling miss
   io.perf.pendingMiss := s1_valid && !s1_fetchFinish
+  io.perf.idle        := !s1_valid
 
   XSPerfAccumulate("stallCycles_fetch_icacheMain", !s1_fire)
   XSPerfAccumulate("stallCycles_fetch_icacheMain_prefetch", s0_valid && !io.fromWayLookup.valid)

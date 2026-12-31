@@ -463,11 +463,13 @@ class ICacheTopdownInfo(implicit p: Parameters) extends ICacheBundle {
 class MainPipePerfInfo(implicit p: Parameters) extends ICacheBundle {
   val rawHits:     Vec[Bool] = Vec(PortNumber, Bool())
   val pendingMiss: Bool      = Bool() // currently handling a miss
+  val idle:        Bool      = Bool() // no in-flight s1 fetch
 }
 
 // inner PrefetchPipe -> top
 class PrefetchPipePerfInfo(implicit p: Parameters) extends ICacheBundle {
   val pendingItlbMiss: Bool = Bool()
+  val idle:            Bool = Bool() // no in-flight s1/s2 prefetch
 }
 
 // inner WayLookup -> top
