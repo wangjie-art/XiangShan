@@ -30,7 +30,7 @@ case class AoPDmpParams(
   l2OutQueueSize: Int = 8
 ) extends PrefetcherParams
 
-class AoPDmpPrefetcherIO()(implicit p: Parameters) extends PrefetcherIO {
+class AoPDmpPrefetcherIO()(implicit p: Parameters) extends PrefetcherIO with HasDCacheParameters {
   val refillTrain = Flipped(ValidIO(new TrainReqBundle()))
   val refillData = Input(UInt(blockBits.W))
   val l2PfqBusy = Input(Bool())
@@ -38,7 +38,6 @@ class AoPDmpPrefetcherIO()(implicit p: Parameters) extends PrefetcherIO {
 
 class AoPDmpPrefetcher()(implicit p: Parameters) extends BasePrefecher with HasL1PrefetchSourceParameter {
   override lazy val io = IO(new AoPDmpPrefetcherIO())
-  override def name: String = "aop_dmp"
 
   private val RegionEntries = 8
   private val PcConfEntries = 32
@@ -251,7 +250,7 @@ class AoPDmpPrefetcher()(implicit p: Parameters) extends BasePrefecher with HasL
 
   io.l2_req.valid := l2OutQueue.io.deq.valid && enable_r
   io.l2_req.bits.addr := l2OutQueue.io.deq.bits
-  io.l2_req.bits.source := MemReqSource.Prefetch2L2Unknown.id.U
+  io.l2_req.bits.source := MemReqSource.Prefetch2L2Berti.id.U
   l2OutQueue.io.deq.ready := io.l2_req.ready && enable_r
 
   // L2-only for Phase11a (zero L1D pollution risk)

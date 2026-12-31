@@ -608,6 +608,10 @@ class FusionDecoder(implicit p: Parameters) extends XSModule {
 
   io.clear.head := false.B
 
+  val hartId = p(XSCoreParamsKey).HartId
+  val enableRvAuipcFusion = Constantin.createRecord(s"fusion_enableRvAuipc$hartId", initValue = false)
+  val enableRvSextFusion  = Constantin.createRecord(s"fusion_enableRvSext$hartId", initValue = false)
+
   val instrPairs = io.in.dropRight(1).zip(io.in.drop(1)).map(x => Seq(x._1, x._2))
   instrPairs.zip(io.dec).zip(io.out).zipWithIndex.foreach{ case (((pair, dec), out), i) =>
     val fusionList = Seq(
@@ -647,7 +651,15 @@ class FusionDecoder(implicit p: Parameters) extends XSModule {
     )
     val fire = io.in(i).valid && io.inReady(i)
     val instrPairValid = RegEnable(VecInit(pair.map(_.valid)).asUInt.andR, false.B, io.inReady(i))
-    val fusionVec = RegEnable(VecInit(fusionList.map(_.isValid)), fire)
+    val fusionValidVec = fusionList.map { f =>
+      f.fusionName match {
+        case "auipc_addi" => f.isValid && enableRvAuipcFusion
+        case "slli56_srai56" | "slliw24_sraiw24" | "slli48_srai48" | "slli32_srai32" =>
+          f.isValid && enableRvSextFusion
+        case _ => f.isValid
+      }
+    }
+    val fusionVec = RegEnable(VecInit(fusionValidVec), fire)
     // HINT instructions are not considered for fusion.
     // NOTE: The RD of some FENCE instructions are not 0, but they are also HINT instructions.
     //       However, as FENCE instructions can never be fused, we do not need to consider them.
