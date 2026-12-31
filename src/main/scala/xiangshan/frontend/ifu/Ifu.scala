@@ -41,6 +41,8 @@ import xiangshan.frontend.IfuToFtqIO
 import xiangshan.frontend.IfuToGpAddrMem
 import xiangshan.frontend.IfuToInstrUncacheIO
 import xiangshan.frontend.InstrUncacheToIfuIO
+import xiangshan.frontend.NovaUcFillBundle
+import xiangshan.frontend.NovaUcPayload
 import xiangshan.frontend.PreDecodeInfo
 import xiangshan.frontend.bpu.BranchAttribute
 import xiangshan.frontend.ibuffer.IBufPtr
@@ -67,6 +69,13 @@ class Ifu(implicit p: Parameters) extends IfuModule
     // IBuffer: enqueue
     val toIBuffer:    DecoupledIO[FetchToIBuffer] = DecoupledIO(new FetchToIBuffer)
     val ibufferEmpty: Bool                        = Input(Bool())
+
+    // NovaUopCache coordination & passive fill
+    val ucIdle:             Bool                    = Output(Bool())
+    val ucPrevEndIsHalfRvi: Bool                    = Output(Bool())
+    val ucCurEnqPtr:        IBufPtr                 = Output(new IBufPtr)
+    val ucEnq:              Valid[UInt]             = Flipped(Valid(UInt(log2Ceil(IBufferEnqueueWidth).W)))
+    val ucFill:             Valid[NovaUcFillBundle] = Output(Valid(new NovaUcFillBundle))
 
     // Backend: gpaMem
     val toBackend:    IfuToBackendIO = new IfuToBackendIO
@@ -366,6 +375,8 @@ class Ifu(implicit p: Parameters) extends IfuModule
     s1_prevIBufEnqPtrDup := uncacheRedirect.prevIBufEnqPtr + uncacheRedirect.instrCount
   }.elsewhen(s1_fire && !(s1_icacheMeta(0).isUncache && s1_icacheMeta(0).exception.isNone)) {
     s1_prevIBufEnqPtrDup := s1_prevIBufEnqPtrDup.head + s1_instrCount
+  }.elsewhen(io.ucEnq.valid) {
+    s1_prevIBufEnqPtrDup := s1_prevIBufEnqPtrDup.head + io.ucEnq.bits
   }
 
   // useUncacheFetch controls whether the instruction fetch operation follows the uncache control logic.
@@ -815,6 +826,64 @@ class Ifu(implicit p: Parameters) extends IfuModule
   perfAnalyzer.io.perfInfo.toIBufferInfo.startVAddr(0) := s2_fetchBlock(0).startVAddr.toUInt
   perfAnalyzer.io.perfInfo.toIBufferInfo.startVAddr(1) := s2_fetchBlock(1).startVAddr.toUInt
   io.toIBuffer.bits.topdownInfo                        := perfAnalyzer.io.topdownOut.topdown
+
+  // ---------------------------------------------------------------------------
+  // XS-NovaFront Milestone 3A: NovaUopCache coordination & wb-verified fill
+  // ---------------------------------------------------------------------------
+  io.ucIdle             := !s0_valid && !s1_valid && !s2_valid && !wbValid && !uncacheBusy
+  io.ucPrevEndIsHalfRvi := s0_prevEndIsHalfRvi
+  io.ucCurEnqPtr        := s1_prevIBufEnqPtrDup.head
+
+  private val s2_ucFillEligible = s2_fire &&
+    !s2_flush &&
+    s2_firstValid &&
+    !s2_secondValid &&
+    !s2_useUncacheFetch &&
+    !s2_prevEndIsHalfRviInfo.valid &&
+    !s2_totalEndHalfRvi.valid &&
+    !s2_icacheMeta(0).exception.hasException &&
+    !s2_rvcException.hasException &&
+    !s2_icacheMeta(0).isBackendException &&
+    !s2_icacheMeta(0).hasSatpFlush &&
+    !s2_icacheMeta(0).isUncache &&
+    !io.frontendTrigger.tEnableVec.asUInt.orR &&
+    (s2_instrCount > 0.U) &&
+    (s2_instrCount <= FetchBlockInstNum.U)
+
+  private def unalignRight[T <: Data](in: Vec[T], sh: UInt, zero: T): Vec[T] = {
+    VecInit((0 until FetchBlockInstNum).map { rawIdx =>
+      MuxLookup(sh, zero)(
+        (0 until 4).map { s =>
+          val srcIdx = rawIdx + s
+          s.U(2.W) -> in(srcIdx)
+        }
+      )
+    })
+  }
+
+  private val s2_alignedIsRvcVec = VecInit(s2_expandedInstrVec.map(_.isRvc))
+  private val s2_alignedPcOffsetVec = VecInit((0 until IBufferEnqueueWidth).map { i =>
+    (s2_alignedInstrPcVec(i).toUInt - s2_fetchBlock(0).startVAddr.toUInt)(6, 0)
+  })
+
+  private val s2_ucPayload = Wire(new NovaUcPayload)
+  s2_ucPayload.instrs         := unalignRight(s2_expandedInstrDataVec, s2_alignShiftNum, 0.U(32.W))
+  s2_ucPayload.isRvc          := unalignRight(s2_alignedIsRvcVec, s2_alignShiftNum, false.B)
+  s2_ucPayload.pcOffset       := unalignRight(s2_alignedPcOffsetVec, s2_alignShiftNum, 0.U(7.W))
+  s2_ucPayload.instrEndOffset := unalignRight(io.toIBuffer.bits.instrEndOffset, s2_alignShiftNum, 0.U.asTypeOf(new InstrEndOffset))
+
+  private val s2_ucFillBits = Wire(new NovaUcFillBundle)
+  s2_ucFillBits.startVAddr     := s2_fetchBlock(0).startVAddr.toUInt
+  s2_ucFillBits.taken          := s2_fetchBlock(0).takenCfiOffset.valid
+  s2_ucFillBits.takenCfiOffset := s2_fetchBlock(0).takenCfiOffset.bits
+  s2_ucFillBits.instrCount     := s2_instrCount
+  s2_ucFillBits.payload        := s2_ucPayload
+
+  private val wb_ucFillValid = RegNext(s2_ucFillEligible && !backendRedirect, false.B)
+  private val wb_ucFillBits  = RegEnable(s2_ucFillBits, s2_ucFillEligible)
+
+  io.ucFill.valid := wb_ucFillValid && !wbRedirect.valid && !backendRedirect && !uncacheRedirect.valid
+  io.ucFill.bits  := wb_ucFillBits
 
   XSPerfAccumulate("2fetch_to_ibuffer", io.toIBuffer.fire && s2_secondValid)
 }

@@ -27,7 +27,6 @@ import chisel3._
 import chisel3.util._
 import freechips.rocketchip.diplomacy.LazyModuleImp
 import org.chipsalliance.cde.config.Parameters
-import utility.Constantin
 import utility.HasPerfEvents
 import utility.RegNextWithEnable
 import utils.AddrField
@@ -36,6 +35,7 @@ import xiangshan.WfiReqBundle
 import xiangshan.cache.mmu.TlbRequestIO
 import xiangshan.frontend.FtqToICacheIO
 import xiangshan.frontend.ICacheToIfuIO
+import xiangshan.frontend.ICacheUcBypassIO
 
 class ICacheImp(outer: ICache) extends LazyModuleImp(outer) with HasICacheParameters with HasPerfEvents {
   class ICacheIO(implicit p: Parameters) extends ICacheBundle {
@@ -55,11 +55,12 @@ class ICacheImp(outer: ICache) extends LazyModuleImp(outer) with HasICacheParame
     // backend/CSR
     val csrPfEnable: Bool = Input(Bool())
     // flush
-    val fencei:       Bool = Input(Bool())
-    val flush:        Bool = Input(Bool())
-    val l0Invalidate: Bool = Input(Bool())
+    val fencei: Bool = Input(Bool())
+    val flush:  Bool = Input(Bool())
     // wfi
     val wfi: WfiReqBundle = Flipped(new WfiReqBundle)
+    // NovaUopCache bypass hook
+    val ucBypass: ICacheUcBypassIO = new ICacheUcBypassIO
   }
 
   val io: ICacheIO = IO(new ICacheIO)
@@ -103,7 +104,6 @@ class ICacheImp(outer: ICache) extends LazyModuleImp(outer) with HasICacheParame
   private val replacer   = Module(new ICacheReplacer)
   private val prefetcher = Module(new ICachePrefetchPipe)
   private val wayLookup  = Module(new ICacheWayLookup)
-  private val novaL0     = Module(new NovaL0LoopCache)
 
   private val eccEnable = if (EnableCtrlUnit) outer.ctrlUnitOpt.get.module.io.eccEnable else true.B
 
@@ -145,71 +145,31 @@ class ICacheImp(outer: ICache) extends LazyModuleImp(outer) with HasICacheParame
     metaArray.io.read <> prefetcher.io.metaRead
   }
 
-  // ---------------------------------------------------------------------------
-  // XS-NovaFront Milestone 1: NovaL0LoopCache lockstep bypass & passive fill
-  // ---------------------------------------------------------------------------
-  private val novaL0Enable = Constantin.createRecord("EnableNovaL0", true)
-  private val novaL0Invalidate = io.fencei ||
-    io.l0Invalidate ||
-    mainPipe.io.error.valid ||
+  // NovaUopCache bypass status & control
+  private val ucBypassCase1 = io.ucBypass.bypassCase1
+  private val ucBypassCase2 = io.ucBypass.bypassCase2
+  private val ucBypassAny   = ucBypassCase1 || ucBypassCase2
+  private val ucHolding     = io.ucBypass.ucHolding
+
+  io.ucBypass.wayLookupEmpty    := wayLookup.io.perf.empty
+  io.ucBypass.wayLookupValid    := wayLookup.io.toMainPipe.valid
+  io.ucBypass.wayLookupTwoValid := wayLookup.io.toMainPipe.bits.wayLookupInfo(1).valid
+  io.ucBypass.wayLookupHeadSafe := !wayLookup.io.toMainPipe.bits.wayLookupInfo(0).bits.isMmio &&
+    (wayLookup.io.toMainPipe.bits.wayLookupInfo(0).bits.itlbPbmt === 0.U) &&
+    !wayLookup.io.toMainPipe.bits.wayLookupInfo(0).bits.itlbException.hasException
+  io.ucBypass.prefetcherIdle    := prefetcher.io.perf.idle
+  io.ucBypass.mainPipeIdle      := mainPipe.io.perf.idle
+  io.ucBypass.icacheInvalidate  := mainPipe.io.error.valid ||
     mainPipe.io.metaFlush.req.map(_.valid).reduce(_ || _)
 
-  private val l0OutValid = RegInit(false.B)
-  private val l0OutReq   = Reg(new MainPipeToIfuReq)
-  private val l0OutFlush = io.fromFtq.redirectFlush ||
-    io.fromFtq.flushFromBpu.shouldFlushByStage3(l0OutReq.info(0).ftqIdx, l0OutValid)
-  private val l0OutFire      = l0OutValid && !l0OutFlush && io.toIfu.req.ready
-  private val l0OutCanAccept = !l0OutValid || l0OutFlush || io.toIfu.req.ready
-
-  private val ftqMainReq0 = io.fromFtq.toMainPipe.bits.req(0)
-  private val ftqPrefReq0 = io.fromFtq.toPrefetch.bits.req(0)
-  private val ftqPrefSingleFdip = ftqPrefReq0.source.isFdip &&
-    (!io.fromFtq.toPrefetch.bits.twoPrefetchCase.valid || !io.fromFtq.toPrefetch.bits.req(1).source.isFdip)
-  private val ftqReq0BpuFlush = io.fromFtq.flushFromBpu.shouldFlushByStage2(ftqMainReq0.ftqIdx, true.B) ||
-    io.fromFtq.flushFromBpu.shouldFlushByStage3(ftqMainReq0.ftqIdx, true.B)
-
-  private val l0CanBypass = novaL0Enable &&
-    !novaL0Invalidate &&
-    !io.fromFtq.redirectFlush &&
-    wayLookup.io.perf.empty &&
-    prefetcher.io.perf.idle &&
-    mainPipe.io.perf.idle &&
-    io.fromFtq.toMainPipe.valid &&
-    io.fromFtq.toPrefetch.valid &&
-    ftqMainReq0.valid &&
-    ftqPrefSingleFdip &&
-    (ftqPrefReq0.ftqIdx === ftqMainReq0.ftqIdx) &&
-    !ftqMainReq0.hasBackendException &&
-    !ftqMainReq0.hasSatpFlush &&
-    !ftqPrefReq0.backendException.hasException &&
-    !ftqReq0BpuFlush &&
-    l0OutCanAccept
-
-  novaL0.io.invalidate        := novaL0Invalidate
-  novaL0.io.lookup.req        := ftqMainReq0
-  novaL0.io.lookup.valid      := l0CanBypass
-  private val l0BypassFire    = l0CanBypass && novaL0.io.lookup.hit
-  novaL0.io.lookup.bypassFire := l0BypassFire
-
-  novaL0.io.fill.mainPipeFire    := mainPipe.io.toIfu.req.fire
-  novaL0.io.fill.mainPipeReq     := mainPipe.io.toIfu.req.bits
-  novaL0.io.fill.mainPipeCorrupt := mainPipe.io.toIfu.corrupt(0).reduce(_ || _)
-
-  when(l0BypassFire) {
-    l0OutValid := true.B
-    l0OutReq   := novaL0.io.lookup.resp
-  }.elsewhen(l0OutFire || l0OutFlush) {
-    l0OutValid := false.B
-  }
-
-  prefetcher.io.flush        := io.fromFtq.redirectFlush
-  prefetcher.io.csrPfEnable  := io.csrPfEnable
-  prefetcher.io.eccEnable    := eccEnable
-  prefetcher.io.missResp     := missUnit.io.resp
-  prefetcher.io.flushFromBpu := io.fromFtq.flushFromBpu
-  prefetcher.io.fromFtq.valid := io.fromFtq.toPrefetch.valid && !l0BypassFire
+  prefetcher.io.flush         := io.fromFtq.redirectFlush
+  prefetcher.io.csrPfEnable   := io.csrPfEnable
+  prefetcher.io.eccEnable     := eccEnable
+  prefetcher.io.missResp      := missUnit.io.resp
+  prefetcher.io.flushFromBpu  := io.fromFtq.flushFromBpu
+  prefetcher.io.fromFtq.valid := io.fromFtq.toPrefetch.valid && !ucBypassCase1
   prefetcher.io.fromFtq.bits  := io.fromFtq.toPrefetch.bits
-  io.fromFtq.toPrefetch.ready := Mux(l0BypassFire, true.B, prefetcher.io.fromFtq.ready)
+  io.fromFtq.toPrefetch.ready := Mux(ucBypassCase1, true.B, prefetcher.io.fromFtq.ready)
 
   missUnit.io.hartId := io.hartId
   missUnit.io.fencei := io.fencei
@@ -221,23 +181,28 @@ class ICacheImp(outer: ICache) extends LazyModuleImp(outer) with HasICacheParame
   missUnit.io.memGrant.bits  := DontCare
   missUnit.io.memGrant <> bus.d
 
-  mainPipe.io.flush        := io.fromFtq.redirectFlush
-  mainPipe.io.flushFromBpu := io.fromFtq.flushFromBpu
-  mainPipe.io.eccEnable    := eccEnable
-  mainPipe.io.hartId       := io.hartId
-  mainPipe.io.missResp     := missUnit.io.resp
-  mainPipe.io.fromFtq.valid := io.fromFtq.toMainPipe.valid && !l0BypassFire
-  mainPipe.io.fromFtq.bits  := io.fromFtq.toMainPipe.bits
-  io.fromFtq.toMainPipe.ready := Mux(l0BypassFire, true.B, mainPipe.io.fromFtq.ready)
-  mainPipe.io.fromWayLookup <> wayLookup.io.toMainPipe
-  io.toFtq.fromMainPipe := mainPipe.io.toFtq
-  when(l0BypassFire) {
+  mainPipe.io.flush             := io.fromFtq.redirectFlush
+  mainPipe.io.flushFromBpu      := io.fromFtq.flushFromBpu
+  mainPipe.io.eccEnable         := eccEnable
+  mainPipe.io.hartId            := io.hartId
+  mainPipe.io.missResp          := missUnit.io.resp
+  mainPipe.io.fromFtq.valid       := io.fromFtq.toMainPipe.valid && !ucBypassAny && !ucHolding
+  mainPipe.io.fromFtq.bits        := io.fromFtq.toMainPipe.bits
+  io.fromFtq.toMainPipe.ready     := Mux(ucBypassAny, true.B, Mux(ucHolding, false.B, mainPipe.io.fromFtq.ready))
+  mainPipe.io.fromWayLookup.valid := wayLookup.io.toMainPipe.valid && !ucBypassCase2 && !ucHolding
+  mainPipe.io.fromWayLookup.bits  := wayLookup.io.toMainPipe.bits
+  wayLookup.io.toMainPipe.ready   := Mux(ucBypassCase2, true.B, Mux(ucHolding, false.B, mainPipe.io.fromWayLookup.ready))
+  io.toFtq.fromMainPipe           := mainPipe.io.toFtq
+  when(ucBypassAny) {
     io.toFtq.fromMainPipe.realTwoFetchValid := false.B
   }
 
   wayLookup.io.flush        := io.fromFtq.redirectFlush
   wayLookup.io.flushFromBpu := io.fromFtq.flushFromBpu
   wayLookup.io.fromMainPipe := mainPipe.io.toWayLookup
+  when(ucBypassCase2) {
+    wayLookup.io.fromMainPipe.realTwoFetchValid := false.B
+  }
   wayLookup.io.write <> prefetcher.io.wayLookupWrite
   wayLookup.io.update := missUnit.io.resp
 
@@ -253,18 +218,14 @@ class ICacheImp(outer: ICache) extends LazyModuleImp(outer) with HasICacheParame
   // notify IFU that Icache pipeline is available
   io.toIfu.fetchReady := io.fromFtq.toMainPipe.ready
 
-  // send final accepted fetch bundle (older L0 bypass entry has strict priority)
-  io.toIfu.req.valid        := Mux(l0OutValid, !l0OutFlush, mainPipe.io.toIfu.req.valid)
-  io.toIfu.req.bits         := Mux(l0OutValid, l0OutReq, mainPipe.io.toIfu.req.bits)
-  mainPipe.io.toIfu.req.ready := !l0OutValid && io.toIfu.req.ready
-
-  private val lastToIfuFromL0 = RegEnable(l0OutFire, false.B, io.toIfu.req.fire)
-  io.toIfu.corrupt := Mux(lastToIfuFromL0, 0.U.asTypeOf(io.toIfu.corrupt), mainPipe.io.toIfu.corrupt)
+  // send final accepted fetch bundle
+  io.toIfu.req <> mainPipe.io.toIfu.req
+  io.toIfu.corrupt := mainPipe.io.toIfu.corrupt
 
   // perf
-  io.toIfu.perf.hits         := Mux(l0OutValid, VecInit(Seq.fill(PortNumber)(true.B)), mainPipe.io.perf.rawHits)
-  io.toIfu.perf.isDoubleLine := io.toIfu.req.bits.info(0).perf_isCrossLine
-  io.toIfu.perf.exception    := io.toIfu.req.bits.info(0).icacheMeta.exception
+  io.toIfu.perf.hits         := mainPipe.io.perf.rawHits
+  io.toIfu.perf.isDoubleLine := mainPipe.io.toIfu.req.bits.info(0).perf_isCrossLine
+  io.toIfu.perf.exception    := mainPipe.io.toIfu.req.bits.info(0).icacheMeta.exception
 
   // topdown perf
   // when mainPipe is handling a miss, it will create a bubble in Ifu pipe

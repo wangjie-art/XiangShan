@@ -242,17 +242,51 @@ class FrontendInlinedImp(outer: FrontendInlined) extends FrontendInlinedImpBase(
   // ICache-Backend
   icache.io.csrPfEnable := RegNext(csrCtrl.pfCtrl.l1I_pf_enable)
   icache.io.fencei      := RegNext(io.fencei)
-  icache.io.l0Invalidate := sfence.valid ||
+
+  // XS-NovaFront Milestone 3A: 512-entry NovaUopCache (bypasses ICache + IFU -> IBuffer)
+  private val novaUc = Module(new NovaUopCache)
+  private val pmpCsrWrite = csrCtrl.distributeCsr.w.valid &&
+    (csrCtrl.distributeCsr.w.bits.addr >= 0x3a0.U) &&
+    (csrCtrl.distributeCsr.w.bits.addr <= 0x3ef.U)
+  private val fsIsOffChanged = csrCtrl.fsIsOff =/= RegNext(csrCtrl.fsIsOff, false.B)
+  private val novaUcInvalidate = icache.io.fencei ||
+    icache.io.ucBypass.icacheInvalidate ||
+    sfence.valid ||
     tlbCsr.satp.changed ||
     tlbCsr.vsatp.changed ||
     tlbCsr.hgatp.changed ||
     tlbCsr.priv.virtChanged ||
     (tlbCsr.priv.imode =/= RegNext(tlbCsr.priv.imode, 3.U)) ||
-    csrCtrl.distributeCsr.w.valid
+    pmpCsrWrite ||
+    fsIsOffChanged
 
-  // IFU-Ibuffer
-  ifu.io.toIBuffer <> ibuffer.io.in
-  ifu.io.ibufferEmpty := ibuffer.io.empty
+  novaUc.io.invalidate          := novaUcInvalidate
+  novaUc.io.redirectFlush       := ftq.io.toICache.redirectFlush
+  novaUc.io.ifuWbRedirect       := ifu.io.toFtq.wbRedirect.valid
+  novaUc.io.flushFromBpu        := ftq.io.toICache.flushFromBpu
+  novaUc.io.triggerEnabled      := csrCtrl.frontendTrigger.tEnableVec.asUInt.orR
+  novaUc.io.toPrefetchValid     := ftq.io.toICache.toPrefetch.valid
+  novaUc.io.toPrefetchBits      := ftq.io.toICache.toPrefetch.bits
+  novaUc.io.toMainPipeValid     := ftq.io.toICache.toMainPipe.valid
+  novaUc.io.toMainPipeBits      := ftq.io.toICache.toMainPipe.bits
+  novaUc.io.icache              <> icache.io.ucBypass
+  novaUc.io.ifuIdle             := ifu.io.ucIdle
+  novaUc.io.ifuPrevEndIsHalfRvi := ifu.io.ucPrevEndIsHalfRvi
+  novaUc.io.ifuCurEnqPtr        := ifu.io.ucCurEnqPtr
+  ifu.io.ucEnq                  := novaUc.io.ifuUcEnq
+  novaUc.io.fill                := ifu.io.ucFill
+
+  // IFU / NovaUopCache -> IBuffer arbitration
+  ibuffer.io.in.valid := Mux(novaUc.io.toIBuffer.valid, true.B, ifu.io.toIBuffer.valid)
+  ibuffer.io.in.bits  := Mux(novaUc.io.toIBuffer.valid, novaUc.io.toIBuffer.bits, ifu.io.toIBuffer.bits)
+  ibuffer.io.in.bits.prevInstrCount := Mux(
+    novaUc.io.prevInstrCountValid,
+    novaUc.io.prevInstrCount,
+    ifu.io.toIBuffer.bits.prevInstrCount
+  )
+  novaUc.io.toIBuffer.ready := ibuffer.io.in.ready
+  ifu.io.toIBuffer.ready    := !novaUc.io.toIBuffer.valid && ibuffer.io.in.ready
+  ifu.io.ibufferEmpty       := ibuffer.io.empty
 
   ftq.io.fromBackend <> io.backend.toFtq
   io.backend.fromFtq := ftq.io.toBackend

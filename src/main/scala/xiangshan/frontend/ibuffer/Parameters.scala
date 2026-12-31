@@ -20,7 +20,7 @@ import xiangshan.frontend.HasFrontendParameters
 // For users: these are default IBuffer parameters set by dev, do not change them here,
 // use top-level Parameters.scala instead.
 case class IBufferParameters(
-    Size:         Int = 64,
+    Size:         Int = 48,
     NumWriteBank: Int = 4, // should divide Size, used in pre-alignment in Ifu for better timing
     NumReadBank:  Int = 8  // should divide Size, also should >= DecodeWidth
 ) {
