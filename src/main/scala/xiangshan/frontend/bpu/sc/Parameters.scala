@@ -22,19 +22,22 @@ import xiangshan.frontend.bpu.ScTableInfo
 
 case class ScParameters(
     PathTableInfos: Seq[ScTableInfo] = Seq(
-      new ScTableInfo(128, 8),
-      new ScTableInfo(128, 16)
+      new ScTableInfo(256, 8),
+      new ScTableInfo(256, 16),
+      new ScTableInfo(256, 32)
     ),
     GlobalTableInfos: Seq[ScTableInfo] = Seq(
-      new ScTableInfo(128, 8),
-      new ScTableInfo(128, 16)
+      new ScTableInfo(256, 8),
+      new ScTableInfo(256, 16),
+      new ScTableInfo(256, 32)
     ),
     BackwardTableInfos: Seq[ScTableInfo] = Seq(
-      new ScTableInfo(128, 4),
-      new ScTableInfo(128, 8)
+      new ScTableInfo(256, 4),
+      new ScTableInfo(256, 8),
+      new ScTableInfo(256, 16)
     ),
-    ImliTableInfo:       ScTableInfo = new ScTableInfo(128, 8),
-    BiasTableInfo:       ScTableInfo = new ScTableInfo(128, 0),
+    ImliTableInfo:       ScTableInfo = new ScTableInfo(256, 8),
+    BiasTableInfo:       ScTableInfo = new ScTableInfo(256, 0),
     NumWays:             Int = 8,
     BiasUseTageBitWidth: Int = 2,    // use tage_taken as index bits
     PathEnable:          Boolean = true,
@@ -44,7 +47,7 @@ case class ScParameters(
     BiasEnable:          Boolean = true,
     CtrWidth:            Int = 6,
     ThresholdWidth:      Int = 13,
-    ThresholdInit:       Int = 1130, // magic number,greater than min and less than max
+    ThresholdInit:       Int = 1554, // scaled proportionally for 11 tables (within [1024, 8191])
     NumBanks:            Int = 2,
     WriteBufferSize:     Int = 4,
     EnableScTrace:       Boolean = false

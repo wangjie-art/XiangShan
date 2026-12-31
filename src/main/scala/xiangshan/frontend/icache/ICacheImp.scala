@@ -150,10 +150,9 @@ class ICacheImp(outer: ICache) extends LazyModuleImp(outer) with HasICacheParame
   // ---------------------------------------------------------------------------
   private val novaL0Enable = Constantin.createRecord("EnableNovaL0", true)
   private val novaL0Invalidate = io.fencei ||
-    prefetcher.io.itlbFlushPipe ||
     io.l0Invalidate ||
     mainPipe.io.error.valid ||
-    mainPipe.io.metaFlush.req.valid
+    mainPipe.io.metaFlush.req.map(_.valid).reduce(_ || _)
 
   private val l0OutValid = RegInit(false.B)
   private val l0OutReq   = Reg(new MainPipeToIfuReq)

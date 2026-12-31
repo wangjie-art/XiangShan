@@ -19,7 +19,7 @@ import xiangshan.frontend.bpu.HasBpuParameters
 
 // default MicroBtb parameters, do not change here, use top-level xiangshan/Parameters.scala
 case class MicroBtbParameters(
-    NumEntries:     Int = 32,
+    NumEntries:     Int = 64,
     TagWidth:       Int = 22,
     TargetWidth:    Int = 22, // 2B aligned
     UsefulCntWidth: Int = 2,

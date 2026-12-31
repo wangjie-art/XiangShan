@@ -21,14 +21,17 @@ import xiangshan.frontend.bpu.IttageTableInfo
 
 case class IttageParameters(
     TableInfos: Seq[IttageTableInfo] = Seq(
-      new IttageTableInfo(256, 4),
-      new IttageTableInfo(256, 8),
+      new IttageTableInfo(512, 4),
+      new IttageTableInfo(512, 8),
       new IttageTableInfo(512, 13),
-      new IttageTableInfo(512, 16),
-      new IttageTableInfo(512, 32)
+      new IttageTableInfo(512, 21),
+      new IttageTableInfo(512, 34),
+      new IttageTableInfo(512, 56),
+      new IttageTableInfo(512, 96),
+      new IttageTableInfo(512, 192)
     ),
     NumBanks:           Int = 2,
-    TagWidth:           Int = 9,
+    TagWidth:           Int = 11,
     ConfidenceCntWidth: Int = 2,
     UsefulCntWidth:     Int = 1,
     UseAltOnNaWidth:    Int = 4,

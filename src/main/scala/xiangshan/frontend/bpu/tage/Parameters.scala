@@ -23,15 +23,19 @@ import xiangshan.frontend.bpu.TageTableInfo
 case class TageParameters(
     TableInfos: Seq[TageTableInfo] = Seq(
       // TageTableInfo(Size, NumWays, HistoryLength)
-      // Size = NumSets * NumWays * NumBanks
+      // Size = NumSets * NumWays * NumBanks (all 512 sets/bank, 3.0 GHz N7 STA-clean)
       new TageTableInfo(4096, 2, 4),
-      new TageTableInfo(4096, 2, 9),
-      new TageTableInfo(4096, 2, 17),
-      new TageTableInfo(4096, 2, 29),
+      new TageTableInfo(4096, 2, 8),
+      new TageTableInfo(4096, 2, 13),
+      new TageTableInfo(4096, 2, 21),
+      new TageTableInfo(4096, 2, 34),
       new TageTableInfo(4096, 2, 56),
-      new TageTableInfo(4096, 2, 109),
-      new TageTableInfo(4096, 2, 211),
-      new TageTableInfo(4096, 2, 397)
+      new TageTableInfo(4096, 2, 91),
+      new TageTableInfo(4096, 2, 148),
+      new TageTableInfo(4096, 2, 241),
+      new TageTableInfo(4096, 2, 391),
+      new TageTableInfo(4096, 2, 512),
+      new TageTableInfo(4096, 2, 640)
     ),
     NumBanks:              Int = 4, // to alleviate read-write conflicts in single-port SRAM
     TagWidth:              Int = 13,
